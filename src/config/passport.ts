@@ -1,9 +1,15 @@
 import passport from 'passport';
 import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
+import { Request } from 'express';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { getGlobalConfig } from '../models/AppConfig';
 import { env } from './env';
+import {
+  canonicalizeEmail,
+  checkSignupIpEligibility,
+  getClientIp
+} from '../utils/authHelpers';
 
 const GOOGLE_CLIENT_ID = env.GOOGLE_CLIENT_ID;
 const GOOGLE_CLIENT_SECRET = env.GOOGLE_CLIENT_SECRET;
@@ -18,19 +24,40 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
         clientID: GOOGLE_CLIENT_ID,
         clientSecret: GOOGLE_CLIENT_SECRET,
         callbackURL: `${BACKEND_URL}/api/auth/google/callback`,
-        proxy: true
+        proxy: true,
+        passReqToCallback: true
       },
-      async (_accessToken, _refreshToken, profile, done) => {
+      async (req: Request, _accessToken, _refreshToken, profile, done) => {
         try {
           const emailEntry = profile.emails?.[0] as { value?: string; verified?: boolean } | undefined;
           const rawEmail = emailEntry?.value || '';
           const normalizedEmail = rawEmail.trim().toLowerCase();
+          const canonical = normalizedEmail ? canonicalizeEmail(normalizedEmail) : '';
+          const clientIp = getClientIp(req);
 
           // Find existing account by Google ID first
           let user = await User.findOne({ googleId: profile.id });
           if (user) {
+            if (user.status === 'suspended') {
+              return done(null, false, { message: 'account_suspended' });
+            }
+            let dirty = false;
             if (normalizedEmail && user.email !== normalizedEmail) {
               user.email = normalizedEmail;
+              user.canonicalEmail = canonical;
+              dirty = true;
+            }
+            if (!user.emailVerified || user.status === 'pending') {
+              user.emailVerified = true;
+              user.status = 'active';
+              dirty = true;
+            }
+            if (clientIp && user.lastLoginIp !== clientIp) {
+              user.lastLoginIp = clientIp;
+              dirty = true;
+            }
+            user.lastActiveAt = new Date();
+            if (dirty || true) {
               await user.save();
             }
             return done(null, user);
@@ -40,23 +67,43 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
             return done(new Error('Google account did not provide an email address'), undefined);
           }
 
-          // Case-insensitive email lookup so existing accounts (email/password
-          // or legacy mixed-case Google records) link seamlessly to the same user
+          // Case-insensitive & canonical email lookup so existing accounts
+          // (including pending email/password signups or Gmail dot aliases)
+          // link cleanly and verify automatically via Google.
           user = await User.findOne({
-            email: { $regex: `^${escapeRegex(normalizedEmail)}$`, $options: 'i' }
+            $or: [
+              { email: { $regex: `^${escapeRegex(normalizedEmail)}$`, $options: 'i' } },
+              ...(canonical ? [{ canonicalEmail: canonical }] : [])
+            ]
           });
 
           if (user) {
+            if (user.status === 'suspended') {
+              return done(null, false, { message: 'account_suspended' });
+            }
             if (emailEntry?.verified === false) {
               return done(new Error('Google email address is not verified'), undefined);
             }
             user.googleId = profile.id;
             user.email = normalizedEmail;
+            user.canonicalEmail = canonical;
+            user.emailVerified = true;
+            if (user.status === 'pending') {
+              user.status = 'active';
+            }
+            if (clientIp) user.lastLoginIp = clientIp;
+            user.lastActiveAt = new Date();
             if (!user.avatarUrl && profile.photos?.[0]?.value) {
               user.avatarUrl = profile.photos[0].value;
             }
             await user.save();
             return done(null, user);
+          }
+
+          // Brand-new Google signup: enforce IP multi-account guard
+          const ipCheck = await checkSignupIpEligibility(clientIp);
+          if (!ipCheck.allowed) {
+            return done(null, false, { message: 'ip_limit_reached' });
           }
 
           const config = await getGlobalConfig();
@@ -73,7 +120,13 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
           user = await User.create({
             displayName: finalDisplayName,
             email: normalizedEmail,
+            canonicalEmail: canonical,
             googleId: profile.id,
+            status: 'active',
+            emailVerified: true,
+            signupIp: clientIp || undefined,
+            lastLoginIp: clientIp || undefined,
+            lastActiveAt: new Date(),
             avatarUrl: profile.photos?.[0]?.value || `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(finalDisplayName)}`,
             isAdmin: isFirstUser,
             isSuperAdmin: isFirstUser,

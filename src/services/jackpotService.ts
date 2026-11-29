@@ -169,6 +169,7 @@ export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) =
     state: session.state,
     totalQuestions: Array.isArray(session.randomizedQuestions) ? session.randomizedQuestions.length : 0,
     defaultTimeLimit: session.jackpot?.defaultTimeLimit ?? 15,
+    scheduledAt: session.jackpot?.scheduledAt || null,
     hasJoined: Boolean(matchedPlayer),
     myNickname: matchedPlayer?.nickname,
     myAvatar: matchedPlayer?.avatar,
@@ -176,10 +177,36 @@ export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) =
   };
 };
 
-// Notify all connected clients whenever live Jackpot room availability/counts change
-export const emitJackpotLiveUpdate = (io: Server | undefined | null) => {
+// Notify all connected clients whenever live Jackpot room availability/counts change.
+// Coalesced with a 2-second throttle window so a burst of 100 players joining at once
+// doesn't trigger 100 global broadcasts × 100 client GET /api/jackpot/live refetches.
+let jackpotLiveEmitTimer: NodeJS.Timeout | null = null;
+let lastJackpotLiveEmitAt = 0;
+const JACKPOT_LIVE_EMIT_MIN_INTERVAL_MS = 2000;
+
+export const emitJackpotLiveUpdate = (io: Server | undefined | null, immediate = false) => {
   if (!io) return;
-  io.emit('jackpot_live_updated', { timestamp: Date.now() });
+
+  const now = Date.now();
+  const elapsed = now - lastJackpotLiveEmitAt;
+
+  if (immediate || elapsed >= JACKPOT_LIVE_EMIT_MIN_INTERVAL_MS) {
+    if (jackpotLiveEmitTimer) {
+      clearTimeout(jackpotLiveEmitTimer);
+      jackpotLiveEmitTimer = null;
+    }
+    lastJackpotLiveEmitAt = now;
+    io.emit('jackpot_live_updated', { timestamp: now });
+    return;
+  }
+
+  if (!jackpotLiveEmitTimer) {
+    jackpotLiveEmitTimer = setTimeout(() => {
+      jackpotLiveEmitTimer = null;
+      lastJackpotLiveEmitAt = Date.now();
+      io.emit('jackpot_live_updated', { timestamp: lastJackpotLiveEmitAt });
+    }, JACKPOT_LIVE_EMIT_MIN_INTERVAL_MS - elapsed);
+  }
 };
 
 // Atomically and idempotently refund a single paid JackpotEntry (used when

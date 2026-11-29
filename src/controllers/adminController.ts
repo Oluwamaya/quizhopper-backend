@@ -268,6 +268,11 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
         displayName: user.displayName,
         email: user.email,
         phone: user.phone || '',
+        status: user.status || 'active',
+        emailVerified: user.emailVerified !== false,
+        signupIp: user.signupIp || '',
+        lastLoginIp: user.lastLoginIp || '',
+        lastActiveAt: user.lastActiveAt || user.createdAt,
         isPremium: user.isPremium,
         isAdmin: Boolean(user.isAdmin || user.isSuperAdmin),
         isSuperAdmin: Boolean(user.isSuperAdmin),
@@ -287,17 +292,23 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
 // Modify user flags (grant Premium, Toggle Admin / Super Admin, adjust balance/coins)
 export const updateUserStatus = async (req: AuthRequest, res: Response) => {
   try {
-    const { targetUserId, isPremium, isAdmin, isSuperAdmin, balance, coins } = req.body;
+    const { targetUserId, isPremium, isAdmin, isSuperAdmin, status, balance, coins } = req.body;
 
     if (!targetUserId) {
       return res.status(400).json({ success: false, message: 'Target User ID is required' });
     }
 
-    if (targetUserId === req.userId && (isAdmin === false || isSuperAdmin === false)) {
-      return res.status(400).json({ success: false, message: 'You cannot revoke your own Super Admin rights' });
+    if (targetUserId === req.userId && (isAdmin === false || isSuperAdmin === false || status === 'suspended')) {
+      return res.status(400).json({ success: false, message: 'You cannot revoke or suspend your own Super Admin account' });
     }
 
     const updateFields: any = {};
+    if (status !== undefined && ['pending', 'active', 'suspended'].includes(status)) {
+      updateFields.status = status;
+      if (status === 'active') {
+        updateFields.emailVerified = true;
+      }
+    }
     if (isPremium !== undefined) updateFields.isPremium = !!isPremium;
     if (isAdmin !== undefined) {
       updateFields.isAdmin = !!isAdmin;

@@ -24,13 +24,27 @@ export const startSessionCleanupCron = (io: Server) => {
         const ageMinutes = ageMs / (1000 * 60);
 
         // Jackpot rooms: auto-cancel & refund all paid players if never started
-        // within 60 minutes, or if abandoned mid-game for over 2 hours.
+        // within 60 minutes of its scheduled start time (or creation time if
+        // unscheduled), or if abandoned mid-game for over 2 hours.
         if (session.isJackpot) {
+          const scheduledMs = session.jackpot?.scheduledAt
+            ? new Date(session.jackpot.scheduledAt).getTime()
+            : 0;
+          const anchorMs = Math.max(session.createdAt.getTime(), Number.isFinite(scheduledMs) ? scheduledMs : 0);
+          const minutesPastAnchor = (now.getTime() - anchorMs) / (1000 * 60);
+
           let jackpotReason = '';
-          if (session.state === 'LOBBY' && ageMinutes >= JACKPOT_LOBBY_TIMEOUT_MINUTES) {
+          if (session.state === 'LOBBY' && minutesPastAnchor >= JACKPOT_LOBBY_TIMEOUT_MINUTES) {
             jackpotReason = `Jackpot room did not start within ${JACKPOT_LOBBY_TIMEOUT_MINUTES} minutes`;
-          } else if (session.state !== 'LOBBY' && ageMinutes >= 120) {
-            jackpotReason = 'Active Jackpot room remained open for over 2 hours without finishing';
+          } else if (session.state !== 'LOBBY') {
+            const activeAnchorMs = Math.max(
+              anchorMs,
+              session.questionActiveSince ? new Date(session.questionActiveSince).getTime() : 0
+            );
+            const activeAgeMinutes = (now.getTime() - activeAnchorMs) / (1000 * 60);
+            if (activeAgeMinutes >= 120) {
+              jackpotReason = 'Active Jackpot room remained open for over 2 hours without finishing';
+            }
           }
 
           if (jackpotReason) {

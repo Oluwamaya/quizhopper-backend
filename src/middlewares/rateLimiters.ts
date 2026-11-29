@@ -1,10 +1,10 @@
 import rateLimit from 'express-rate-limit';
 
 // Applied globally to /api — generous ceiling to stop scraping/abuse without
-// bothering normal usage.
+// blocking 100+ players joining simultaneously from a shared venue/school/church Wi-Fi IP.
 export const generalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 500,
+  limit: 2500,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, message: 'Too many requests. Please try again later.' }

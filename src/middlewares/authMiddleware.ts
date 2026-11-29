@@ -16,16 +16,23 @@ export interface AuthRequest extends Request {
 interface JwtPayload {
   id: string;
   email: string;
+  sid?: string;
   iat?: number;
 }
 
-// Rejects tokens issued before the user's most recent password reset/change
-// (1-second skew buffer allows the fresh token issued right after the change).
-export const isTokenRevokedByPasswordChange = async (userId: string, tokenIatSeconds?: number): Promise<boolean> => {
-  if (!tokenIatSeconds) return false;
-  const user = await User.findById(userId).select('passwordChangedAt');
+// Rejects tokens issued before the user's most recent password reset/change,
+// replaced by a newer login on another device, or belonging to accounts that
+// are suspended / not yet email-verified.
+export const isTokenRevokedByPasswordChange = async (
+  userId: string,
+  tokenIatSeconds?: number,
+  tokenSid?: string
+): Promise<boolean> => {
+  const user = await User.findById(userId).select('passwordChangedAt activeSessionId status emailVerified');
   if (!user) return true;
-  if (!user.passwordChangedAt) return false;
+  if (user.status === 'suspended' || user.status === 'pending' || user.emailVerified === false) return true;
+  if (user.activeSessionId && tokenSid !== user.activeSessionId) return true;
+  if (!tokenIatSeconds || !user.passwordChangedAt) return false;
   return tokenIatSeconds * 1000 < user.passwordChangedAt.getTime() - 1000;
 };
 
@@ -45,7 +52,7 @@ export const optionalAuth = async (req: AuthRequest, _res: Response, next: NextF
   if (token) {
     try {
       const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
-      const revoked = await isTokenRevokedByPasswordChange(decoded.id, decoded.iat);
+      const revoked = await isTokenRevokedByPasswordChange(decoded.id, decoded.iat, decoded.sid);
       if (!revoked) {
         req.userId = decoded.id;
         req.userEmail = decoded.email;
@@ -79,9 +86,24 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
     // Verify token
     const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
 
-    // Immediately invalidate tokens issued before the last password reset/change
-    const revoked = await isTokenRevokedByPasswordChange(decoded.id, decoded.iat);
-    if (revoked) {
+    const user = await User.findById(decoded.id).select('passwordChangedAt activeSessionId status emailVerified');
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Account not found. Please log in again.' });
+    }
+    if (user.status === 'suspended') {
+      return res.status(403).json({ success: false, code: 'ACCOUNT_SUSPENDED', message: 'Your account has been suspended. Contact support for assistance.' });
+    }
+    if (user.status === 'pending' || user.emailVerified === false) {
+      return res.status(403).json({ success: false, code: 'EMAIL_NOT_VERIFIED', message: 'Please verify your email address before accessing your account.' });
+    }
+    if (user.activeSessionId && decoded.sid !== user.activeSessionId) {
+      return res.status(401).json({
+        success: false,
+        code: 'SESSION_REPLACED',
+        message: 'You were signed out because your account was logged in on another device.'
+      });
+    }
+    if (decoded.iat && user.passwordChangedAt && decoded.iat * 1000 < user.passwordChangedAt.getTime() - 1000) {
       return res.status(401).json({ success: false, message: 'Your password was recently changed. Please log in again.' });
     }
     

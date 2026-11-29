@@ -14,7 +14,12 @@ import {
   serializeLiveJackpotRoom
 } from '../services/jackpotService';
 import { emitAdminTransaction, emitWalletUpdate } from '../utils/adminEvents';
-import { sendJackpotEntryEmail } from '../services/emailService';
+import {
+  sendJackpotEntryEmail,
+  sendJackpotEventAnnouncementEmail,
+  sendJackpotSuperAdminAlertEmail
+} from '../services/emailService';
+import { env } from '../config/env';
 import {
   forceCloseActiveRoom,
   registerActiveRoom,
@@ -416,6 +421,8 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       playerLimit,
       entryCostCoins,
       defaultTimeLimit,
+      scheduledAt,
+      notifyPlayers,
       questions
     } = req.body || {};
 
@@ -439,6 +446,19 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     const parsedTimer = defaultTimeLimit === undefined ? 15 : Number(defaultTimeLimit);
     if (!Number.isInteger(parsedTimer) || parsedTimer < 5 || parsedTimer > 120) {
       return res.status(400).json({ success: false, message: 'Timer per question must be between 5 and 120 seconds' });
+    }
+
+    let parsedScheduledAt: Date | undefined;
+    if (scheduledAt !== undefined && scheduledAt !== null && String(scheduledAt).trim() !== '') {
+      const dt = new Date(scheduledAt);
+      if (Number.isNaN(dt.getTime())) {
+        return res.status(400).json({ success: false, message: 'Invalid event date & time' });
+      }
+      const maxFutureMs = 365 * 24 * 60 * 60 * 1000;
+      if (dt.getTime() > Date.now() + maxFutureMs) {
+        return res.status(400).json({ success: false, message: 'Event date cannot be more than 1 year in the future' });
+      }
+      parsedScheduledAt = dt;
     }
 
     const qError = validateJackpotQuestions(questions, parsedTimer);
@@ -491,6 +511,7 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         entryCostCoins: parsedEntryCost,
         paidSeatsCount: 0,
         defaultTimeLimit: parsedTimer,
+        ...(parsedScheduledAt ? { scheduledAt: parsedScheduledAt } : {}),
         winners: []
       },
       randomizedQuestions
@@ -503,9 +524,82 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     const io = req.app.get('socketio');
     emitJackpotLiveUpdate(io);
 
+    // Dispatch role-aware ZeptoMail notifications asynchronously so creation returns immediately:
+    // 1. All active non-admin users receive the Player Event Announcement (when notifyPlayers !== false).
+    // 2. If created by a Jackpot Admin (not Super Admin), Super Admin(s) receive a separate Oversight Alert.
+    //    If created by a Super Admin, Jackpot Admins are NOT notified.
+    const shouldNotifyPlayers = notifyPlayers !== false;
+    const creatorIsSuperAdmin = Boolean(adminUser.isSuperAdmin);
+    const publicBaseUrl = env.CLIENT_URL.replace(/\/+$/, '');
+    const joinUrl = `${publicBaseUrl}/join/jackpot/${gamePin}`;
+    const adminUrl = `${publicBaseUrl}/admin/jackpot`;
+
+    void (async () => {
+      try {
+        if (shouldNotifyPlayers) {
+          const activePlayers = await User.find({
+            status: 'active',
+            emailVerified: { $ne: false },
+            isAdmin: { $ne: true },
+            isSuperAdmin: { $ne: true }
+          }).select('displayName email');
+
+          const BATCH_SIZE = 15;
+          for (let i = 0; i < activePlayers.length; i += BATCH_SIZE) {
+            const batch = activePlayers.slice(i, i + BATCH_SIZE);
+            await Promise.allSettled(
+              batch.map((player) =>
+                sendJackpotEventAnnouncementEmail({
+                  to: player.email,
+                  name: player.displayName || 'Player',
+                  roomTitle: session.jackpot!.title,
+                  prizeLabel: session.jackpot!.prizeLabel,
+                  entryCostCoins: session.jackpot!.entryCostCoins,
+                  playerLimit: session.playerLimit,
+                  scheduledAt: session.jackpot?.scheduledAt || null,
+                  joinUrl
+                })
+              )
+            );
+            if (i + BATCH_SIZE < activePlayers.length) {
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+          }
+        }
+
+        // Only alert Super Admins when a Jackpot Admin hosts/creates the event
+        if (!creatorIsSuperAdmin) {
+          const superAdmins = await User.find({
+            isSuperAdmin: true,
+            status: { $ne: 'suspended' }
+          }).select('displayName email');
+
+          await Promise.allSettled(
+            superAdmins.map((sa) =>
+              sendJackpotSuperAdminAlertEmail({
+                to: sa.email,
+                superAdminName: sa.displayName || 'Super Admin',
+                hostName: adminUser.displayName,
+                hostEmail: adminUser.email,
+                roomTitle: session.jackpot!.title,
+                gamePin,
+                prizeLabel: session.jackpot!.prizeLabel,
+                entryCostCoins: session.jackpot!.entryCostCoins,
+                playerLimit: session.playerLimit,
+                scheduledAt: session.jackpot?.scheduledAt || null,
+                adminUrl
+              })
+            )
+          );
+        }
+      } catch (notifyErr) {
+        console.error('[JackpotNotify] Background email notification error:', notifyErr);
+      }
+    })();
+
     return res.status(201).json({
       success: true,
-      message: 'Jackpot Room is now LIVE!',
+      message: 'Jackpot Event published! Share your promo flyer or open the host lobby whenever you are ready.',
       room: {
         id: String(session._id),
         gamePin,
@@ -515,6 +609,7 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         playerLimit: session.playerLimit,
         totalQuestions: randomizedQuestions.length,
         defaultTimeLimit: parsedTimer,
+        scheduledAt: session.jackpot?.scheduledAt || null,
         state: session.state,
         chatEnabled: session.chatEnabled
       }
@@ -569,6 +664,7 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
         playersJoined: s.players.length,
         totalQuestions: s.randomizedQuestions?.length || 0,
         defaultTimeLimit: s.jackpot?.defaultTimeLimit ?? 15,
+        scheduledAt: s.jackpot?.scheduledAt || null,
         state: s.state,
         cancelReason: s.jackpot?.cancelReason,
         refundProcessedAt: s.jackpot?.refundProcessedAt,
@@ -614,6 +710,7 @@ export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response)
         playersJoined: session.players.length,
         totalQuestions: session.randomizedQuestions?.length || 0,
         defaultTimeLimit: session.jackpot.defaultTimeLimit,
+        scheduledAt: session.jackpot.scheduledAt || null,
         state: session.state,
         cancelReason: session.jackpot.cancelReason,
         refundProcessedAt: session.jackpot.refundProcessedAt,

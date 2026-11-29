@@ -242,3 +242,134 @@ export const sendJackpotEntryEmail = async (params: {
     html: wrapEmailLayout('Jackpot Room Entry Confirmed', bodyHtml)
   });
 };
+
+export const sendEmailVerificationEmail = async (params: {
+  to: string;
+  name: string;
+  verifyLink: string;
+  code: string;
+}) => {
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Welcome to Quiz Hopper, <strong>${escapeHtml(params.name)}</strong>!</p>
+    <p style="margin:0 0 18px;">Please verify your email address to activate your account and start playing or hosting live quizzes.</p>
+    <p style="margin:0 0 10px;font-weight:700;color:#ffffff;">Option 1 — Enter this 6-digit verification code:</p>
+    <div style="margin:0 0 22px;padding:16px;background:#0e0920;border:1.5px solid #4c3a8a;border-radius:12px;text-align:center;font-size:30px;font-weight:900;letter-spacing:8px;color:#fbd38d;">
+      ${escapeHtml(params.code)}
+    </div>
+    <p style="margin:0 0 14px;font-weight:700;color:#ffffff;">Option 2 — Click the button below:</p>
+    <div style="text-align:center;margin:0 0 22px;">
+      <a href="${escapeHtml(params.verifyLink)}" style="display:inline-block;padding:13px 28px;background:linear-gradient(135deg,#0070f3 0%,#7928ca 100%);color:#ffffff;text-decoration:none;font-weight:700;border-radius:10px;">
+        Verify My Email
+      </a>
+    </div>
+    <p style="margin:0;font-size:13px;color:#a0aec0;">
+      This verification code and link expire in <strong>24 hours</strong>. If you did not create a Quiz Hopper account, you can safely ignore this email.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `Verify your Quiz Hopper account — Code: ${params.code}`,
+    html: wrapEmailLayout('Verify Your Email Address', bodyHtml)
+  });
+};
+
+export const sendJackpotEventAnnouncementEmail = async (params: {
+  to: string;
+  name: string;
+  roomTitle: string;
+  prizeLabel: string;
+  entryCostCoins: number;
+  playerLimit: number;
+  scheduledAt?: Date | string | null;
+  joinUrl: string;
+}) => {
+  const scheduleText = params.scheduledAt
+    ? new Date(params.scheduledAt).toLocaleString('en-NG', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+    : 'Live Right Now!';
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong>${escapeHtml(params.name)}</strong>, 🏆</p>
+    <p style="margin:0 0 18px;">A new <strong>Quiz Hopper Jackpot Event</strong> has just been announced — reserve your seat before spots fill up!</p>
+    <div style="background:#0e0920;border:1.5px solid #d69e2e;border-radius:14px;padding:18px;margin:0 0 22px;">
+      <p style="margin:0 0 8px;font-size:17px;font-weight:800;color:#ffffff;">${escapeHtml(params.roomTitle)}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Jackpot Prize:</strong> <span style="color:#fefcbf;font-weight:800;">${escapeHtml(params.prizeLabel)}</span></p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Event Date &amp; Time:</strong> ${escapeHtml(scheduleText)}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Entry Fee:</strong> ${params.entryCostCoins} Coins</p>
+      <p style="margin:0;"><strong style="color:#fbd38d;">Max Seats:</strong> ${params.playerLimit} Players &bull; Top 5 Winners Qualify</p>
+    </div>
+    <div style="text-align:center;margin:0 0 20px;">
+      <a href="${escapeHtml(params.joinUrl)}" style="display:inline-block;padding:14px 28px;background:linear-gradient(135deg,#ecc94b 0%,#ed8936 100%);color:#160c24;text-decoration:none;font-weight:900;border-radius:10px;">
+        Reserve Your Seat Now
+      </a>
+    </div>
+    <p style="margin:0;font-size:13px;color:#a0aec0;">
+      Make sure your phone number is saved on your Quiz Hopper profile before joining so our team can reach you if you finish in the Top 5.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `🏆 New Jackpot Event: "${params.roomTitle}" — Win ${params.prizeLabel}!`,
+    html: wrapEmailLayout('New Jackpot Event Announced', bodyHtml)
+  });
+};
+
+export const sendJackpotSuperAdminAlertEmail = async (params: {
+  to: string;
+  superAdminName: string;
+  hostName: string;
+  hostEmail: string;
+  roomTitle: string;
+  gamePin: string;
+  prizeLabel: string;
+  entryCostCoins: number;
+  playerLimit: number;
+  scheduledAt?: Date | string | null;
+  adminUrl: string;
+}) => {
+  const scheduleText = params.scheduledAt
+    ? new Date(params.scheduledAt).toLocaleString('en-NG', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+    : 'Immediate (Live Lobby)';
+
+  const maxCoinPool = params.entryCostCoins * params.playerLimit;
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong>${escapeHtml(params.superAdminName)}</strong>,</p>
+    <p style="margin:0 0 18px;">A <strong>Jackpot Admin</strong> just created a new Jackpot Event on Quiz Hopper. Here are the control-room details:</p>
+    <div style="background:#0e0920;border:1.5px solid #4c3a8a;border-radius:14px;padding:18px;margin:0 0 22px;">
+      <p style="margin:0 0 8px;"><strong style="color:#90cdf4;">Created By:</strong> ${escapeHtml(params.hostName)} (${escapeHtml(params.hostEmail)})</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Event Title:</strong> ${escapeHtml(params.roomTitle)}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Room PIN:</strong> ${escapeHtml(params.gamePin)}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Prize Label:</strong> ${escapeHtml(params.prizeLabel)}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Schedule:</strong> ${escapeHtml(scheduleText)}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Capacity &amp; Entry:</strong> ${params.playerLimit} players &times; ${params.entryCostCoins} coins (Max pool: ${maxCoinPool} coins)</p>
+    </div>
+    <div style="text-align:center;margin:0 0 18px;">
+      <a href="${escapeHtml(params.adminUrl)}" style="display:inline-block;padding:13px 26px;background:linear-gradient(135deg,#0070f3 0%,#7928ca 100%);color:#ffffff;text-decoration:none;font-weight:700;border-radius:10px;">
+        Inspect in Super Admin Control Room
+      </a>
+    </div>
+    <p style="margin:0;font-size:12px;color:#a0aec0;">
+      You received this oversight notification because a Jackpot Admin published a new Jackpot event.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.superAdminName,
+    subject: `[Control Room] Jackpot Admin Created "${params.roomTitle}" (${params.prizeLabel})`,
+    html: wrapEmailLayout('Super Admin Jackpot Oversight Alert', bodyHtml)
+  });
+};

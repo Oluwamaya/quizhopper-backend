@@ -40,6 +40,29 @@ const emitSocketError = (socket: Socket, err: any, context: string) => {
 // Track active timers by game pin
 const activeTimers: { [gamePin: string]: NodeJS.Timeout } = {};
 
+// Per-room coalesced lobby_update broadcast timers. When 100 players join or
+// reconnect within a few seconds, coalescing into a 250ms window turns 100
+// full-roster broadcasts × 100 recipients (10,000 deliveries) into ~4/sec.
+const lobbyUpdateTimers: { [gamePin: string]: NodeJS.Timeout } = {};
+const LOBBY_UPDATE_COALESCE_MS = 250;
+
+const scheduleLobbyUpdate = (io: Server | undefined | null, gamePin: string) => {
+  if (!io) return;
+  if (lobbyUpdateTimers[gamePin]) return;
+
+  lobbyUpdateTimers[gamePin] = setTimeout(() => {
+    delete lobbyUpdateTimers[gamePin];
+    const session = activeSessions[gamePin];
+    if (!session) return;
+    io.to(`room:${gamePin}`).emit('lobby_update', {
+      players: (session.players || []).map((p: any) => ({
+        nickname: p.nickname,
+        avatar: p.avatar
+      }))
+    });
+  }, LOBBY_UPDATE_COALESCE_MS);
+};
+
 // In-memory cache of each active room's quiz document. player_submit_answer
 // runs inside a per-room lock (see withRoomLock) that serializes concurrent
 // answers, so any awaited work inside it directly multiplies into the queue
@@ -111,6 +134,10 @@ export const clearRoomMemory = (gamePin: string) => {
     clearTimeout(activeTimers[gamePin]);
     delete activeTimers[gamePin];
   }
+  if (lobbyUpdateTimers[gamePin]) {
+    clearTimeout(lobbyUpdateTimers[gamePin]);
+    delete lobbyUpdateTimers[gamePin];
+  }
 };
 
 // Registers a newly created room (e.g. from the HTTP Jackpot controller) into
@@ -158,7 +185,7 @@ export const syncPaidJackpotPlayerToActiveRoom = async (
   });
 
   if (io && playersList) {
-    io.to(`room:${gamePin}`).emit('lobby_update', { players: playersList });
+    scheduleLobbyUpdate(io, gamePin);
   }
 };
 
@@ -235,8 +262,8 @@ export const setupGameSockets = (io: Server) => {
     const token = socket.handshake.auth?.token || socket.handshake.query?.token;
     if (token && typeof token === 'string') {
       try {
-        const decoded = jwt.verify(token, JWT_SECRET) as { id: string; email: string; iat?: number };
-        const revoked = await isTokenRevokedByPasswordChange(decoded.id, decoded.iat);
+        const decoded = jwt.verify(token, JWT_SECRET) as { id: string; email: string; sid?: string; iat?: number };
+        const revoked = await isTokenRevokedByPasswordChange(decoded.id, decoded.iat, decoded.sid);
         if (!revoked) {
           socket.userId = decoded.id;
           socket.userEmail = decoded.email;
@@ -765,9 +792,7 @@ export const setupGameSockets = (io: Server) => {
             player: { nickname: rejoinedPlayer.nickname, avatar: rejoinedPlayer.avatar }
           });
 
-          io.to(`room:${gamePin}`).emit('lobby_update', {
-            players: session.players.map((p: any) => ({ nickname: p.nickname, avatar: p.avatar }))
-          });
+          scheduleLobbyUpdate(io, gamePin);
           return;
         }
 
@@ -790,12 +815,53 @@ export const setupGameSockets = (io: Server) => {
           chatMessages
         });
 
-        // Broadcast updated players list to room
-        io.to(`room:${gamePin}`).emit('lobby_update', {
-          players: playersList
-        });
+        // Coalesced broadcast of updated players list to room (scales cleanly to 100+ simultaneous joins)
+        scheduleLobbyUpdate(io, gamePin);
       } catch (err: any) {
         emitSocketError(socket, err, 'player_join_lobby');
+      }
+    });
+
+    // 4d. Player explicitly leaves a waiting room via the Back button.
+    // - Standard (non-Jackpot) room in LOBBY: removes player & frees seat/nickname.
+    // - Jackpot room: keeps their paid seat reserved so they can re-enter anytime,
+    //   and simply unsubscribes this socket from the live lobby channel.
+    socket.on('player_leave_lobby', async ({ gamePin }: { gamePin: string }) => {
+      try {
+        if (!gamePin) return;
+        socket.leave(`room:${gamePin}`);
+
+        const removed = await withRoomLock(gamePin, async () => {
+          const session = await getActiveSession(gamePin);
+          if (!session) return false;
+
+          // Never drop paid seats from a Jackpot room when navigating back
+          if (session.isJackpot) {
+            return false;
+          }
+
+          if (session.state !== 'LOBBY') {
+            return false;
+          }
+
+          const idx = session.players.findIndex((p: any) => p.socketId === socket.id);
+          if (idx === -1) return false;
+
+          const [leaving] = session.players.splice(idx, 1);
+          GameSession.updateOne(
+            { _id: session._id },
+            { $pull: { players: { nickname: leaving.nickname } } }
+          ).catch((err: any) => console.error('DB Leave Lobby Update error:', err));
+
+          syncSession(gamePin, session);
+          return true;
+        });
+
+        if (removed) {
+          scheduleLobbyUpdate(io, gamePin);
+        }
+      } catch (err: any) {
+        console.error('player_leave_lobby error:', err);
       }
     });
 
@@ -1080,7 +1146,8 @@ export const setupGameSockets = (io: Server) => {
               title: session.jackpot.title,
               prizeLabel: session.jackpot.prizeLabel,
               entryCostCoins: session.jackpot.entryCostCoins,
-              playerLimit: session.playerLimit
+              playerLimit: session.playerLimit,
+              scheduledAt: session.jackpot.scheduledAt || null
             }
           : null
       };
@@ -1176,12 +1243,7 @@ export const setupGameSockets = (io: Server) => {
           }
         });
 
-        io.to(`room:${gamePin}`).emit('lobby_update', {
-          players: player.session.players.map((p: any) => ({
-            nickname: p.nickname,
-            avatar: p.avatar
-          }))
-        });
+        scheduleLobbyUpdate(io, gamePin);
       } catch (e) {
         console.error('Player rejoin error:', e);
       }
@@ -1295,15 +1357,19 @@ export const setupGameSockets = (io: Server) => {
           // them and OOM-crashed the process under 100-player load.
 
           const activeSocketsInRoom = io.sockets.adapter.rooms.get(`room:${gamePin}`);
-          const playerSockets = session.players.map((p: any) => p.socketId);
-          const joinedPlayerSocketsInRoom = Array.from(activeSocketsInRoom || []).filter(sid => playerSockets.includes(sid));
+          let joinedPlayersCount = 0;
+          let answeredCount = 0;
+          if (activeSocketsInRoom && activeSocketsInRoom.size > 0) {
+            for (const p of session.players) {
+              if (!p.socketId || !activeSocketsInRoom.has(p.socketId)) continue;
+              joinedPlayersCount++;
+              if (p.answers.some((ans: any) => ans.questionIndex === session.currentQuestionIndex)) {
+                answeredCount++;
+              }
+            }
+          }
 
-          const answeredCount = session.players.filter((p: any) =>
-            p.socketId && joinedPlayerSocketsInRoom.includes(p.socketId) &&
-            p.answers.some((ans: any) => ans.questionIndex === session.currentQuestionIndex)
-          ).length;
-
-          const allAnswered = answeredCount >= joinedPlayerSocketsInRoom.length && joinedPlayerSocketsInRoom.length > 0;
+          const allAnswered = answeredCount >= joinedPlayersCount && joinedPlayersCount > 0;
 
           return { status: 'ok' as const, isCorrect, scoreAwarded, totalScore: player.score, allAnswered };
         });

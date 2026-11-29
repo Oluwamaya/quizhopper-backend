@@ -103,5 +103,8 @@ export const env = {
   ZEPTO_MAIL_API_KEY: process.env.ZEPTO_MAIL_API_KEY || '',
   ZEPTO_MAIL_API_URL: process.env.ZEPTO_MAIL_API_URL || 'https://api.zeptomail.com/v1.1/email',
   ZEPTO_MAIL_FROM_EMAIL: process.env.ZEPTO_MAIL_FROM_EMAIL || 'noreply@quizhopper.online',
-  ZEPTO_MAIL_FROM_NAME: process.env.ZEPTO_MAIL_FROM_NAME || 'Quiz Hopper'
+  ZEPTO_MAIL_FROM_NAME: process.env.ZEPTO_MAIL_FROM_NAME || 'Quiz Hopper',
+
+  // Anti-multi-account registration guard: max accounts permitted per client IP.
+  MAX_ACCOUNTS_PER_IP: Math.max(1, Number(process.env.MAX_ACCOUNTS_PER_IP) || (isProduction ? 2 : 10))
 };

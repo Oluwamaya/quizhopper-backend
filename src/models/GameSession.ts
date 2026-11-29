@@ -42,6 +42,7 @@ export interface IJackpotMeta {
   entryCostCoins: number;
   paidSeatsCount: number;
   defaultTimeLimit: number;
+  scheduledAt?: Date;
   cancelReason?: string;
   refundProcessedAt?: Date;
   winners: IJackpotWinner[];
@@ -108,6 +109,7 @@ const JackpotMetaSchema = new Schema<IJackpotMeta>({
   entryCostCoins: { type: Number, required: true, default: 3, min: 0 },
   paidSeatsCount: { type: Number, default: 0, min: 0 },
   defaultTimeLimit: { type: Number, default: 15, min: 5, max: 120 },
+  scheduledAt: { type: Date },
   cancelReason: { type: String },
   refundProcessedAt: { type: Date },
   winners: [JackpotWinnerSchema]

@@ -9,14 +9,23 @@ export interface IPushSubscription {
   };
 }
 
+export type UserStatus = 'pending' | 'active' | 'suspended';
+
 export interface IUser extends Document {
   displayName: string;
   email: string;
+  canonicalEmail?: string;
   phone?: string;
   avatarUrl?: string;
   googleId?: string;
   password?: string; // Optional for standard Email/Password accounts
   passwordChangedAt?: Date; // Invalidates any JWT issued prior to password change/reset
+  activeSessionId?: string; // Single active session ID — new login invalidates all other devices
+  status: UserStatus;
+  emailVerified: boolean;
+  signupIp?: string;
+  lastLoginIp?: string;
+  lastActiveAt?: Date;
   isPremium: boolean;
   isAdmin: boolean;
   isSuperAdmin: boolean;
@@ -39,6 +48,7 @@ const PushSubscriptionSchema = new Schema<IPushSubscription>({
 const UserSchema = new Schema<IUser>({
   displayName: { type: String, required: true, maxlength: 32 },
   email: { type: String, required: true, unique: true, maxlength: 254 },
+  canonicalEmail: { type: String, index: true, sparse: true, maxlength: 254 },
   phone: { type: String, trim: true, maxlength: 20 },
   avatarUrl: { type: String, maxlength: 1000 },
   googleId: { type: String, unique: true, sparse: true },
@@ -46,6 +56,14 @@ const UserSchema = new Schema<IUser>({
   // that need it explicitly call .select('+password').
   password: { type: String, select: false },
   passwordChangedAt: { type: Date },
+  activeSessionId: { type: String, maxlength: 64 },
+  // Defaults preserve backward compatibility for existing accounts in DB;
+  // new email/password signups explicitly set status='pending', emailVerified=false.
+  status: { type: String, enum: ['pending', 'active', 'suspended'], default: 'active', index: true },
+  emailVerified: { type: Boolean, default: true },
+  signupIp: { type: String, index: true, maxlength: 64 },
+  lastLoginIp: { type: String, maxlength: 64 },
+  lastActiveAt: { type: Date, default: Date.now },
   isPremium: { type: Boolean, default: false },
   isAdmin: { type: Boolean, default: false },
   isSuperAdmin: { type: Boolean, default: false },
@@ -55,5 +73,8 @@ const UserSchema = new Schema<IUser>({
   pushSubscriptions: [PushSubscriptionSchema],
   createdAt: { type: Date, default: Date.now }
 });
+
+// Covers active non-admin player lookup for Jackpot event announcements
+UserSchema.index({ status: 1, isAdmin: 1, isSuperAdmin: 1 });
 
 export const User = model<IUser>('User', UserSchema);

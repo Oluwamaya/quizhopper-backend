@@ -13,9 +13,15 @@ import { emitAdminTransaction, emitWalletUpdate } from '../utils/adminEvents';
 import { sendServerError } from '../middlewares/errorHandler';
 import {
   isEmailConfigured,
+  sendEmailVerificationEmail,
   sendPasswordChangedEmail,
   sendPasswordResetEmail
 } from '../services/emailService';
+import {
+  canonicalizeEmail,
+  checkSignupIpEligibility,
+  getClientIp
+} from '../utils/authHelpers';
 
 const JWT_SECRET = env.JWT_SECRET;
 const CLIENT_URL = env.CLIENT_URL;
@@ -26,6 +32,7 @@ const isPasswordStrongEnough = (password: string): boolean => {
 };
 
 const RESET_TTL_SECONDS = 15 * 60; // 15 minutes
+const VERIFY_TTL_SECONDS = 24 * 60 * 60; // 24 hours
 const MAX_CODE_ATTEMPTS = 5;
 
 const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -38,6 +45,8 @@ const timingSafeEqualHex = (a: string, b: string): boolean => {
 
 const resetTokenCacheKey = (tokenHash: string) => `pwreset:tok:${tokenHash}`;
 const resetCodeCacheKey = (email: string) => `pwreset:code:${email}`;
+const verifyTokenCacheKey = (tokenHash: string) => `emailverify:tok:${tokenHash}`;
+const verifyCodeCacheKey = (email: string) => `emailverify:code:${email}`;
 
 const findUserByEmailCaseInsensitive = (email: string, includePassword = false) => {
   const normalized = email.trim().toLowerCase();
@@ -108,6 +117,57 @@ const issuePasswordVerificationChallenge = async (user: any) => {
   };
 };
 
+// Issues a single-use email verification link + 6-digit code (24h TTL) and
+// sends it via ZeptoMail.
+const issueEmailVerificationChallenge = async (user: any) => {
+  const normalizedEmail = user.email.trim().toLowerCase();
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const rawCode = crypto.randomInt(100000, 1000000).toString();
+
+  const tokenHash = hashSecret(rawToken);
+  const codeHash = hashSecret(rawCode);
+
+  const previousRaw = await getCache(verifyCodeCacheKey(normalizedEmail));
+  if (previousRaw) {
+    try {
+      const prev = JSON.parse(previousRaw) as StoredResetCodePayload;
+      if (prev.tokenHash) await deleteCache(verifyTokenCacheKey(prev.tokenHash));
+    } catch {
+      // ignore malformed legacy entry
+    }
+  }
+
+  await setCache(verifyTokenCacheKey(tokenHash), normalizedEmail, VERIFY_TTL_SECONDS);
+  await setCache(
+    verifyCodeCacheKey(normalizedEmail),
+    JSON.stringify({ codeHash, tokenHash, attempts: 0 } satisfies StoredResetCodePayload),
+    VERIFY_TTL_SECONDS
+  );
+
+  const verifyLink = `${CLIENT_URL}/verify-email?token=${rawToken}&email=${encodeURIComponent(normalizedEmail)}`;
+
+  const emailResult = await sendEmailVerificationEmail({
+    to: normalizedEmail,
+    name: user.displayName || normalizedEmail.split('@')[0],
+    verifyLink,
+    code: rawCode
+  });
+
+  if (!env.isProduction && !emailResult.sent) {
+    console.log('\n======================================================');
+    console.log(`EMAIL VERIFICATION FOR: ${normalizedEmail}`);
+    console.log(`6-Digit Code: ${rawCode}`);
+    console.log(`Verify Link:  ${verifyLink}`);
+    console.log('======================================================\n');
+  }
+
+  return {
+    verifyLink,
+    rawCode,
+    emailSent: emailResult.sent
+  };
+};
+
 // Helper to normalize and validate optional phone numbers
 const validatePhone = (raw: unknown): { valid: boolean; value: string; error?: string } => {
   if (raw === undefined || raw === null || raw === '') {
@@ -136,6 +196,8 @@ const serializeAuthUser = (user: any, hasPasswordOverride?: boolean) => ({
   email: user.email,
   phone: user.phone || '',
   avatarUrl: user.avatarUrl,
+  status: user.status || 'active',
+  emailVerified: user.emailVerified !== false,
   isPremium: user.isPremium,
   isAdmin: Boolean(user.isAdmin || user.isSuperAdmin),
   isSuperAdmin: Boolean(user.isSuperAdmin),
@@ -148,9 +210,37 @@ const serializeAuthUser = (user: any, hasPasswordOverride?: boolean) => ({
     : (user.password !== undefined ? { hasPassword: Boolean(user.password) } : {}))
 });
 
-// Helper to generate and set JWT token
-const sendTokenResponse = (user: any, statusCode: number, res: Response) => {
-  const token = jwt.sign({ id: user._id, email: user.email }, JWT_SECRET, {
+// Helper to enforce single-device login:
+// 1. Rotates user.activeSessionId so every previously issued JWT is invalid immediately.
+// 2. Notifies and disconnects any live Socket.IO sessions for this user on other devices.
+// 3. Signs and sets the new single-session JWT cookie.
+const sendTokenResponse = async (user: any, _statusCode: number, res: Response, req?: Request): Promise<string> => {
+  const sessionId = crypto.randomBytes(16).toString('hex');
+  user.activeSessionId = sessionId;
+  await User.updateOne({ _id: user._id }, { $set: { activeSessionId: sessionId } });
+
+  // Immediately kick any active Socket.IO connections belonging to older sessions
+  const io = req?.app?.get('socketio');
+  if (io && user._id) {
+    const userRoom = `user:${String(user._id)}`;
+    const existingSocketIds = Array.from(io.sockets.adapter.rooms.get(userRoom) || []) as string[];
+    if (existingSocketIds.length > 0) {
+      io.to(userRoom).emit('force_logout', {
+        code: 'SESSION_REPLACED',
+        message: 'You were signed out because your account was logged in on another device.'
+      });
+      setTimeout(() => {
+        for (const sid of existingSocketIds) {
+          const sock = io.sockets.sockets.get(sid);
+          if (sock && sock.connected) {
+            sock.disconnect(true);
+          }
+        }
+      }, 150);
+    }
+  }
+
+  const token = jwt.sign({ id: user._id, email: user.email, sid: sessionId }, JWT_SECRET, {
     expiresIn: '30d'
   });
 
@@ -190,6 +280,8 @@ export const register = async (req: Request, res: Response) => {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
+    const canonical = canonicalizeEmail(normalizedEmail);
+    const clientIp = getClientIp(req);
 
     // Check if displayName (username) is unique
     const usernameTaken = await User.findOne({ displayName: displayName.trim() });
@@ -197,8 +289,14 @@ export const register = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'Username (Display name) is already taken' });
     }
 
-    // Check if email already registered (case-insensitive to match Google signups too)
-    const userExists = await findUserByEmailCaseInsensitive(normalizedEmail, true);
+    // Check if email or canonical email alias already registered (blocks +tag / Gmail dot aliasing)
+    const userExists = await User.findOne({
+      $or: [
+        { email: { $regex: `^${escapeRegex(normalizedEmail)}$`, $options: 'i' } },
+        { canonicalEmail: canonical }
+      ]
+    }).select('+password');
+
     if (userExists) {
       if (!userExists.password && userExists.googleId) {
         return res.status(409).json({
@@ -207,7 +305,25 @@ export const register = async (req: Request, res: Response) => {
           message: 'An account with this email already exists via Google Sign-In. Sign in with Google, or use "Set / Reset Password" to verify your email and add a password.'
         });
       }
+      if (userExists.status === 'pending' || userExists.emailVerified === false) {
+        return res.status(409).json({
+          success: false,
+          code: 'EMAIL_NOT_VERIFIED',
+          email: userExists.email,
+          message: 'This email is already registered and awaiting verification. Check your inbox or request a new verification code.'
+        });
+      }
       return res.status(400).json({ success: false, message: 'Email address is already in use' });
+    }
+
+    // Prevent one user from creating multiple accounts from the same IP address
+    const ipCheck = await checkSignupIpEligibility(clientIp);
+    if (!ipCheck.allowed) {
+      return res.status(429).json({
+        success: false,
+        code: 'IP_SIGNUP_LIMIT',
+        message: ipCheck.message
+      });
     }
 
     // Encrypt password
@@ -220,7 +336,13 @@ export const register = async (req: Request, res: Response) => {
     const user = await User.create({
       displayName: displayName.trim(),
       email: normalizedEmail,
+      canonicalEmail: canonical,
       password: hashedPassword,
+      status: isFirstUser ? 'active' : 'pending',
+      emailVerified: isFirstUser,
+      signupIp: clientIp || undefined,
+      lastLoginIp: clientIp || undefined,
+      lastActiveAt: new Date(),
       avatarUrl: `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(displayName)}`,
       isAdmin: isFirstUser,
       isSuperAdmin: isFirstUser,
@@ -241,7 +363,24 @@ export const register = async (req: Request, res: Response) => {
       });
     }
 
-    const token = sendTokenResponse(user, 201, res);
+    // Standard email/password registrations must verify their email before accessing the platform
+    if (!isFirstUser) {
+      const challenge = await issueEmailVerificationChallenge(user);
+      return res.status(201).json({
+        success: true,
+        requiresEmailVerification: true,
+        email: normalizedEmail,
+        emailDelivery: challenge.emailSent ? 'sent' : 'console',
+        message: challenge.emailSent
+          ? 'Account created! We sent a 6-digit verification code and link to your email. Please verify to activate your account.'
+          : 'Account created! Enter the 6-digit verification code or link to activate your account.',
+        ...(!env.isProduction && !challenge.emailSent
+          ? { devVerifyUrl: challenge.verifyLink, devCode: challenge.rawCode }
+          : {})
+      });
+    }
+
+    const token = await sendTokenResponse(user, 201, res, req);
 
     return res.status(201).json({
       success: true,
@@ -281,14 +420,33 @@ export const login = async (req: Request, res: Response) => {
       return res.status(401).json({ success: false, message: 'Invalid email or password' });
     }
 
-    // Self-heal legacy mixed-case email if needed
-    const normalizedEmail = email.trim().toLowerCase();
-    if (user.email !== normalizedEmail) {
-      user.email = normalizedEmail;
-      await user.save();
+    if (user.status === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        message: 'Your account has been suspended. Please contact support for assistance.'
+      });
     }
 
-    const token = sendTokenResponse(user, 200, res);
+    if (user.status === 'pending' || user.emailVerified === false) {
+      return res.status(403).json({
+        success: false,
+        code: 'EMAIL_NOT_VERIFIED',
+        email: user.email,
+        message: 'Please verify your email address before signing in. Check your inbox or request a new code.'
+      });
+    }
+
+    // Self-heal legacy mixed-case email & record login IP / activity
+    const normalizedEmail = email.trim().toLowerCase();
+    const clientIp = getClientIp(req);
+    user.email = normalizedEmail;
+    if (!user.canonicalEmail) user.canonicalEmail = canonicalizeEmail(normalizedEmail);
+    if (clientIp) user.lastLoginIp = clientIp;
+    user.lastActiveAt = new Date();
+    await user.save();
+
+    const token = await sendTokenResponse(user, 200, res, req);
 
     return res.status(200).json({
       success: true,
@@ -297,6 +455,134 @@ export const login = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     return sendServerError(res, error, 'login');
+  }
+};
+
+// 2b. Verify Email via clickable link token OR 6-digit code
+export const verifyEmail = async (req: Request, res: Response) => {
+  try {
+    const { token, email, code } = req.body || {};
+
+    let verifiedEmail: string | null = null;
+    let tokenHashToClear: string | null = null;
+
+    if (token && typeof token === 'string' && token.trim()) {
+      const tokenHash = hashSecret(token.trim());
+      const cachedEmail = await getCache(verifyTokenCacheKey(tokenHash));
+      if (!cachedEmail) {
+        return res.status(400).json({
+          success: false,
+          message: 'This verification link is invalid or has expired. Please request a new one.'
+        });
+      }
+      verifiedEmail = cachedEmail;
+      tokenHashToClear = tokenHash;
+    } else if (email && code && typeof email === 'string' && typeof code === 'string') {
+      const normalizedEmail = email.trim().toLowerCase();
+      const cleanedCode = code.trim().replace(/\s+/g, '');
+      const rawStored = await getCache(verifyCodeCacheKey(normalizedEmail));
+      if (!rawStored) {
+        return res.status(400).json({
+          success: false,
+          message: 'Verification code is invalid or has expired. Please request a new one.'
+        });
+      }
+
+      let stored: StoredResetCodePayload;
+      try {
+        stored = JSON.parse(rawStored) as StoredResetCodePayload;
+      } catch {
+        return res.status(400).json({ success: false, message: 'Verification session expired. Request a new code.' });
+      }
+
+      if (stored.attempts >= MAX_CODE_ATTEMPTS) {
+        await deleteCache(verifyCodeCacheKey(normalizedEmail));
+        if (stored.tokenHash) await deleteCache(verifyTokenCacheKey(stored.tokenHash));
+        return res.status(429).json({
+          success: false,
+          message: 'Too many failed verification attempts. Please request a new verification code.'
+        });
+      }
+
+      const providedHash = hashSecret(cleanedCode);
+      if (!timingSafeEqualHex(providedHash, stored.codeHash)) {
+        stored.attempts += 1;
+        await setCache(verifyCodeCacheKey(normalizedEmail), JSON.stringify(stored), VERIFY_TTL_SECONDS);
+        return res.status(400).json({
+          success: false,
+          message: `Invalid verification code. ${Math.max(0, MAX_CODE_ATTEMPTS - stored.attempts)} attempt(s) remaining.`
+        });
+      }
+
+      verifiedEmail = normalizedEmail;
+      tokenHashToClear = stored.tokenHash || null;
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Provide either a verification link token or your email and 6-digit code.'
+      });
+    }
+
+    const user = await findUserByEmailCaseInsensitive(verifiedEmail, true);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Account not found.' });
+    }
+    if (user.status === 'suspended') {
+      return res.status(403).json({ success: false, message: 'Your account has been suspended.' });
+    }
+
+    const clientIp = getClientIp(req);
+    user.emailVerified = true;
+    user.status = 'active';
+    if (clientIp) user.lastLoginIp = clientIp;
+    user.lastActiveAt = new Date();
+    await user.save();
+
+    // Burn single-use verification tokens
+    await deleteCache(verifyCodeCacheKey(verifiedEmail));
+    if (tokenHashToClear) {
+      await deleteCache(verifyTokenCacheKey(tokenHashToClear));
+    }
+
+    const authToken = await sendTokenResponse(user, 200, res, req);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Email verified! Your Quiz Hopper account is now active.',
+      token: authToken,
+      user: serializeAuthUser(user, Boolean(user.password))
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'verifyEmail');
+  }
+};
+
+// 2c. Resend Email Verification Code & Link
+export const resendVerificationEmail = async (req: Request, res: Response) => {
+  try {
+    const { email } = req.body || {};
+    if (!email || typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await findUserByEmailCaseInsensitive(normalizedEmail);
+
+    let devPreview: Record<string, string> = {};
+    if (user && (user.status === 'pending' || user.emailVerified === false)) {
+      const challenge = await issueEmailVerificationChallenge(user);
+      if (!env.isProduction && !challenge.emailSent) {
+        devPreview = { devVerifyUrl: challenge.verifyLink, devCode: challenge.rawCode };
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'If an unverified account exists for this email, a fresh verification code and link have been sent.',
+      ...devPreview
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'resendVerificationEmail');
   }
 };
 
@@ -322,7 +608,7 @@ export const adminLogin = async (req: Request, res: Response) => {
       return res.status(401).json({ success: false, message: 'Invalid administrator credentials' });
     }
 
-    const token = sendTokenResponse(user, 200, res);
+    const token = await sendTokenResponse(user, 200, res, req);
 
     return res.status(200).json({
       success: true,
@@ -430,7 +716,7 @@ export const changePassword = async (req: AuthRequest, res: Response) => {
 
     // Re-issue fresh token for this device so the user stays signed in while
     // every previously issued JWT on other devices is invalidated immediately.
-    const freshToken = sendTokenResponse(user, 200, res);
+    const freshToken = await sendTokenResponse(user, 200, res, req);
     sendPasswordChangedEmail({ to: user.email, name: user.displayName }).catch(() => {});
 
     return res.status(200).json({
@@ -522,7 +808,7 @@ export const setPasswordWithCode = async (req: AuthRequest, res: Response) => {
     user.email = normalizedEmail;
     await user.save();
 
-    const freshToken = sendTokenResponse(user, 200, res);
+    const freshToken = await sendTokenResponse(user, 200, res, req);
     sendPasswordChangedEmail({ to: normalizedEmail, name: user.displayName }).catch(() => {});
 
     return res.status(200).json({
@@ -660,11 +946,11 @@ export const resetPassword = async (req: Request, res: Response) => {
 };
 
 // Google OAuth Success Redirect Handler
-export const googleSuccess = (req: Request, res: Response) => {
+export const googleSuccess = async (req: Request, res: Response) => {
   if (!req.user) {
     return res.redirect(`${CLIENT_URL}/login?error=auth_failed`);
   }
-  const token = sendTokenResponse(req.user, 200, res);
+  const token = await sendTokenResponse(req.user, 200, res, req);
   res.redirect(`${CLIENT_URL}/auth/callback?token=${token}`);
 };
 
@@ -711,7 +997,7 @@ export const devLogin = async (req: Request, res: Response) => {
       }
     }
 
-    const token = sendTokenResponse(user, 200, res);
+    const token = await sendTokenResponse(user, 200, res, req);
     return res.status(200).json({
       success: true,
       token,
@@ -761,8 +1047,14 @@ export const getVapidKey = (req: Request, res: Response) => {
   });
 };
 
-// Log out and clear cookies
-export const logout = (req: Request, res: Response) => {
+// Log out, rotate server session ID (revoking the JWT), and clear cookies
+export const logout = async (req: AuthRequest, res: Response) => {
+  if (req.userId) {
+    await User.updateOne(
+      { _id: req.userId },
+      { $set: { activeSessionId: crypto.randomBytes(16).toString('hex') } }
+    ).catch(() => {});
+  }
   res.cookie('token', 'none', {
     expires: new Date(Date.now() + 10 * 1000),
     httpOnly: true

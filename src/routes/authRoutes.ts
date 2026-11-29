@@ -9,6 +9,8 @@ import {
   getVapidKey,
   register,
   login,
+  verifyEmail,
+  resendVerificationEmail,
   adminLogin,
   updateProfile,
   changePassword,
@@ -26,6 +28,8 @@ const router = Router();
 // Standard Auth Mappings
 router.post('/register', authLimiter, register);
 router.post('/login', authLimiter, login);
+router.post('/verify-email', authLimiter, verifyEmail);
+router.post('/resend-verification', authLimiter, resendVerificationEmail);
 
 // Isolated Admin Login Mapping
 router.post('/admin-login', authLimiter, adminLogin);
@@ -47,12 +51,18 @@ router.get(
   passport.authenticate('google', { scope: ['profile', 'email'] })
 );
 
-// Google OAuth callback
-router.get(
-  '/google/callback',
-  passport.authenticate('google', { session: false, failureRedirect: '/login?error=auth_failed' }),
-  googleSuccess
-);
+// Google OAuth callback (custom handler preserves specific failure codes like ip_limit_reached or account_suspended)
+router.get('/google/callback', (req, res, next) => {
+  passport.authenticate('google', { session: false }, (err: any, user: any, info: any) => {
+    const clientUrl = (process.env.CLIENT_URL || 'http://localhost:5173').split(',')[0].trim();
+    if (err || !user) {
+      const code = info?.message || 'auth_failed';
+      return res.redirect(`${clientUrl}/login?error=${encodeURIComponent(code)}`);
+    }
+    req.user = user;
+    return googleSuccess(req, res);
+  })(req, res, next);
+});
 
 // Mock login for developer testing (controller itself 404s in production)
 router.post('/dev-login', authLimiter, devLogin);
