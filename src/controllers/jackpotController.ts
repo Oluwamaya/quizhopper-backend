@@ -619,24 +619,32 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
   }
 };
 
-// 5. ADMIN: List all Jackpot rooms (live, finished, cancelled) with Top 5 winners
+// 5. ADMIN: List Jackpot rooms (Super Admin sees all; Jackpot Admin sees only their own)
 export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => {
   try {
-    const sessions = await GameSession.find({ isJackpot: true })
+    const queryFilter: any = { isJackpot: true };
+    if (!req.isSuperAdmin) {
+      queryFilter.host = req.userId;
+    }
+
+    const sessions = await GameSession.find(queryFilter)
+      .populate('host', 'displayName email isSuperAdmin')
       .sort({ createdAt: -1 })
       .limit(50);
 
     const sessionIds = sessions.map((s) => s._id);
-    const entryStats = await JackpotEntry.aggregate([
-      { $match: { gameSession: { $in: sessionIds } } },
-      {
-        $group: {
-          _id: { gameSession: '$gameSession', status: '$status' },
-          count: { $sum: 1 },
-          coins: { $sum: '$coinsPaid' }
-        }
-      }
-    ]);
+    const entryStats = sessionIds.length > 0
+      ? await JackpotEntry.aggregate([
+          { $match: { gameSession: { $in: sessionIds } } },
+          {
+            $group: {
+              _id: { gameSession: '$gameSession', status: '$status' },
+              count: { $sum: 1 },
+              coins: { $sum: '$coinsPaid' }
+            }
+          }
+        ])
+      : [];
 
     const statsBySession = new Map<string, { paidCount: number; paidCoins: number; refundedCount: number; refundedCoins: number }>();
     for (const row of entryStats) {
@@ -654,6 +662,8 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
 
     const rooms = sessions.map((s) => {
       const st = statsBySession.get(String(s._id)) || { paidCount: 0, paidCoins: 0, refundedCount: 0, refundedCoins: 0 };
+      const hostObj: any = s.host;
+      const hostId = hostObj?._id ? String(hostObj._id) : String(s.host);
       return {
         id: String(s._id),
         gamePin: s.gamePin,
@@ -674,6 +684,10 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
         totalCoinsRefunded: st.refundedCoins,
         winners: s.jackpot?.winners || [],
         canViewPayoutContacts: true,
+        hostId,
+        hostName: hostObj?.displayName || 'Admin',
+        hostIsSuperAdmin: Boolean(hostObj?.isSuperAdmin),
+        isOwner: hostId === String(req.userId),
         createdAt: s.createdAt,
         finishedAt: s.finishedAt
       };
@@ -686,10 +700,16 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
 };
 
 // 6. ADMIN: Get single Jackpot room details & Top 5 winners payout list
+// Super Admin can inspect any room; Jackpot Admin can only inspect rooms they created.
 export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const session = await GameSession.findOne({ _id: id, isJackpot: true });
+    const filter: any = { _id: id, isJackpot: true };
+    if (!req.isSuperAdmin) {
+      filter.host = req.userId;
+    }
+
+    const session = await GameSession.findOne(filter);
     if (!session || !session.jackpot) {
       return res.status(404).json({ success: false, message: 'Jackpot Room not found' });
     }
@@ -738,6 +758,7 @@ export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response)
 };
 
 // 7. ADMIN: Cancel a Jackpot room and refund all paid participants automatically
+// Super Admin can cancel any room; Jackpot Admin can only cancel rooms they created.
 export const adminCancelJackpotRoom = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
@@ -745,7 +766,12 @@ export const adminCancelJackpotRoom = async (req: AuthRequest, res: Response) =>
       ? req.body.reason.trim().slice(0, 200)
       : 'Cancelled by admin';
 
-    const existing = await GameSession.findOne({ _id: id, isJackpot: true });
+    const cancelFilter: any = { _id: id, isJackpot: true };
+    if (!req.isSuperAdmin) {
+      cancelFilter.host = req.userId;
+    }
+
+    const existing = await GameSession.findOne(cancelFilter);
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Jackpot Room not found' });
     }

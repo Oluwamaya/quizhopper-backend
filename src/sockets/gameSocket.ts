@@ -1159,6 +1159,10 @@ export const setupGameSockets = (io: Server) => {
         const session = await getActiveSession(gamePin);
         if (!session) return;
 
+        if (!socket.userId || session.host?.toString() !== socket.userId) {
+          return socket.emit('error', { message: 'Only the host who created this room can access its host lobby.' });
+        }
+
         socket.join(`room:${gamePin}`);
         console.log(`Host re-joined room:${gamePin}`);
 

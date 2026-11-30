@@ -392,8 +392,28 @@ export const getAllTransactions = async (req: AuthRequest, res: Response) => {
 
     const filter: any = {};
     if (!req.isSuperAdmin) {
-      // Jackpot Admins only see Jackpot transactions (entries & refunds), never
-      // users' private Paystack deposits or normal hosting history.
+      // Jackpot Admins only see Jackpot transactions (entries & refunds) for
+      // Jackpot rooms THEY created — never Super Admin's or other admins' rooms,
+      // and never users' private Paystack deposits or normal hosting history.
+      const ownJackpotSessions = await GameSession.find({
+        isJackpot: true,
+        host: req.userId
+      }).select('_id');
+
+      if (ownJackpotSessions.length === 0) {
+        return res.status(200).json({
+          success: true,
+          transactions: [],
+          page,
+          limit,
+          totalCount: 0,
+          totalPages: 1
+        });
+      }
+
+      const ownSessionIdsPattern = ownJackpotSessions.map((s) => String(s._id)).join('|');
+      filter.reference = { $regex: `^jackpot_(entry|refund):(${ownSessionIdsPattern}):` };
+
       if (typeFilter === 'jackpot_entry' || typeFilter === 'jackpot_refund') {
         filter.type = typeFilter;
       } else {
