@@ -8,8 +8,6 @@ const defaultQuizzes = [
   {
     title: 'Current Affairs & Geography Trivia',
     description: 'Test your general knowledge with these 25 fun current affairs and world geography questions!',
-    price: 0,
-    isPublishedToMarketplace: false,
     isDefault: true,
     questions: [
       { question: 'Which country has the longest coastline in the world?', options: ['USA', 'Ghana', 'Nigeria', 'Canada'], correctOption: 'Canada', timeLimit: 10 },
@@ -42,8 +40,6 @@ const defaultQuizzes = [
   {
     title: 'Basic Software Development',
     description: 'Review your programming fundamentals, HTML, CSS, JavaScript, and Node.js concepts with these 25 questions!',
-    price: 0,
-    isPublishedToMarketplace: false,
     isDefault: true,
     questions: [
       { question: 'What does HTML stand for?', options: ['HighText Markup Language', 'HyperText Markup Language', 'HyperTabular Media Layout', 'Home Tool Markup Language'], correctOption: 'HyperText Markup Language', timeLimit: 15 },

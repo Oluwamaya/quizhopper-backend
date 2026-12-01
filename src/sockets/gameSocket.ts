@@ -707,7 +707,11 @@ export const setupGameSockets = (io: Server) => {
           // players to bind their socket and enter cleanly.
           if (session.isJackpot) {
             if (!socket.userId) {
-              return { status: 'join_failed' as const, message: 'Please sign in and join this Jackpot Room from the Jackpot Live card.' };
+              return { status: 'join_failed' as const, message: 'Please sign in and join this prize room from the live card.' };
+            }
+            const joiner = await User.findById(socket.userId).select('isAdmin isSuperAdmin isCreator');
+            if (joiner?.isCreator || joiner?.isAdmin || joiner?.isSuperAdmin) {
+              return { status: 'join_failed' as const, message: 'Creator and Admin accounts cannot join prize rooms as players.' };
             }
             const paidPlayer = session.players.find(
               (p: any) => p.userId && String(p.userId) === String(socket.userId)

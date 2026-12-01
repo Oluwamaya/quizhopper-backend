@@ -87,6 +87,15 @@ export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
 
+    // Content Creators & Admins host/manage prize rooms and must NOT see the player
+    // Jackpot/Creator live feed or other creators' prize rooms to reserve seats.
+    if (userId) {
+      const caller = await User.findById(userId).select('isAdmin isSuperAdmin isCreator');
+      if (caller?.isCreator || caller?.isAdmin || caller?.isSuperAdmin) {
+        return res.status(200).json({ success: true, rooms: [], totalCount: 0 });
+      }
+    }
+
     // Everyone sees rooms in LOBBY. Authenticated players who already paid
     // also see active (QUESTION_ACTIVE / SCOREBOARD) rooms they joined so they
     // can seamlessly re-enter if they closed their tab.
@@ -137,7 +146,14 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
     if (user.isAdmin || user.isSuperAdmin) {
       return res.status(403).json({
         success: false,
-        message: 'Admin accounts cannot join Jackpot Rooms as players.'
+        message: 'Admin accounts cannot join prize rooms as players.'
+      });
+    }
+
+    if (user.isCreator) {
+      return res.status(403).json({
+        success: false,
+        message: 'Content Creator accounts host prize rooms and cannot reserve seats or join prize rooms as players.'
       });
     }
 
@@ -550,9 +566,15 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       });
     }
 
-    const resolvedPrizeLabel = typeof prizeLabel === 'string' && prizeLabel.trim()
-      ? prizeLabel.trim().slice(0, MAX_PRIZE_LABEL_LENGTH)
-      : `₦${prizePoolEscrowNaira.toLocaleString('en-NG')} Cash Prize`;
+    // Always keep the advertised headline prize honest against the locked escrow sum:
+    // if the host left prizeLabel empty or entered a raw numeric amount that doesn't
+    // match the actual escrowed winner breakdown, use the verified escrow total.
+    const rawPrizeLabel = typeof prizeLabel === 'string' ? prizeLabel.trim().slice(0, MAX_PRIZE_LABEL_LENGTH) : '';
+    const strippedNumeric = rawPrizeLabel.replace(/[₦$,\s]/g, '');
+    const isMismatchedNumericLabel = Boolean(strippedNumeric) && /^\d+(\.\d+)?$/.test(strippedNumeric) && Math.round(Number(strippedNumeric)) !== prizePoolEscrowNaira;
+    const resolvedPrizeLabel = (!rawPrizeLabel || isMismatchedNumericLabel)
+      ? `₦${prizePoolEscrowNaira.toLocaleString('en-NG')} Cash Prize`
+      : rawPrizeLabel;
 
     let parsedScheduledAt: Date | undefined;
     if (scheduledAt !== undefined && scheduledAt !== null && String(scheduledAt).trim() !== '') {
@@ -640,9 +662,6 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         description: `${isCreatorHost ? 'Creator Room' : 'Jackpot Room'} — Prize: ${resolvedPrizeLabel}`,
         creator: adminId,
         questions: cleanQuestions,
-        price: 0,
-        priceCoins: 0,
-        isPublishedToMarketplace: false,
         isDefault: false,
         isJackpot: true
       });

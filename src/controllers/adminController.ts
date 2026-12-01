@@ -1,11 +1,10 @@
 import { Response } from 'express';
 import { User } from '../models/User';
 import { Quiz } from '../models/Quiz';
-import { QuizPurchase } from '../models/QuizPurchase';
 import { GameSession } from '../models/GameSession';
 import { JackpotEntry } from '../models/JackpotEntry';
 import { WalletTransaction } from '../models/WalletTransaction';
-import { getGlobalConfig } from '../models/AppConfig';
+import { getGlobalConfig, IAppConfig } from '../models/AppConfig';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { sendServerError } from '../middlewares/errorHandler';
 import { emitWalletUpdate } from '../utils/adminEvents';
@@ -18,10 +17,40 @@ import { sendPlatformAnnouncementEmail } from '../services/emailService';
 // who type things like "." or "(".
 const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// Public-safe subset of platform rules shared across signup pages, creator desk,
+// host dashboard, and withdrawal modals so displayed rates always match live DB rules.
+export const serializePublicConfig = (config: IAppConfig) => ({
+  freeTierLimit: config.freeTierLimit,
+  extraPlayerCoinCost: config.extraPlayerCoinCost,
+  coinPrice: config.coinPrice,
+  signupCoinGift: config.signupCoinGift,
+  aiGenerationCoinCost: config.aiGenerationCoinCost,
+  withdrawalFeePercent: config.withdrawalFeePercent ?? 15,
+  minWithdrawalNaira: config.minWithdrawalNaira ?? 1000,
+  maxWithdrawalNaira: config.maxWithdrawalNaira ?? 100000,
+  dailyWithdrawalLimitNaira: config.dailyWithdrawalLimitNaira ?? 250000,
+  creatorRevenueSharePercent: config.creatorRevenueSharePercent ?? 70,
+  creatorFreeGiveawayFeePercent: config.creatorFreeGiveawayFeePercent ?? 5,
+  updatedAt: config.updatedAt
+});
+
+// Public unauthenticated endpoint so guests on /register and /register/creator
+// see the exact live fees, revenue share, and limits configured by Super Admin.
+export const getPublicPlatformConfig = async (_req: AuthRequest, res: Response) => {
+  try {
+    const config = await getGlobalConfig();
+    res.set('Cache-Control', 'no-store');
+    return res.status(200).json({ success: true, config: serializePublicConfig(config) });
+  } catch (error: any) {
+    return sendServerError(res, error, 'getPublicPlatformConfig');
+  }
+};
+
 // Retrieve global system configuration (commission rate, player limit)
 export const getAdminConfig = async (req: AuthRequest, res: Response) => {
   try {
     const config = await getGlobalConfig();
+    res.set('Cache-Control', 'no-store');
     return res.status(200).json({ success: true, config });
   } catch (error: any) {
     return sendServerError(res, error, 'getAdminConfig');
@@ -144,6 +173,13 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
     config.updatedAt = new Date();
     await config.save();
 
+    // Broadcast updated platform rules live to every connected client so signup
+    // pages, Creator Desk, Host Dashboard, and WithdrawModal stay in sync immediately.
+    const io = req.app.get('socketio');
+    if (io) {
+      io.emit('platform_config_updated', serializePublicConfig(config));
+    }
+
     return res.status(200).json({ success: true, message: 'Settings updated successfully', config });
   } catch (error: any) {
     return sendServerError(res, error, 'updateAdminConfig');
@@ -159,8 +195,6 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
     const [
       totalUsers,
       totalQuizzes,
-      totalPurchases,
-      purchases,
       activeSessions,
       totalFinishedGames,
       normalActiveRooms,
@@ -175,8 +209,6 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
     ] = await Promise.all([
       User.countDocuments(),
       Quiz.countDocuments({ isDefault: false }),
-      QuizPurchase.countDocuments(),
-      QuizPurchase.find().select('pricePaid'),
       GameSession.countDocuments({ state: { $nin: ['FINISHED', 'CANCELLED'] } }),
       GameSession.countDocuments({ state: 'FINISHED' }),
       GameSession.countDocuments({ isJackpot: { $ne: true }, state: { $nin: ['FINISHED', 'CANCELLED'] } }),
@@ -215,7 +247,6 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const totalVolumeCoins = purchases.reduce((acc, curr) => acc + curr.pricePaid, 0);
     const totalCoinsAccumulated = coinsAgg.length > 0 ? coinsAgg[0].total : 0;
     const totalMoneyDeposited = depositAgg.length > 0 ? depositAgg[0].total : 0;
 
@@ -237,8 +268,6 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
         coinPrice,
         totalUsers,
         totalQuizzes,
-        totalPurchases,
-        totalVolumeCoins,
         activeSessions,
         totalFinishedGames,
         totalCoinsAccumulated,
@@ -320,18 +349,6 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
       isJackpot: { $ne: true }
     }).sort({ createdAt: -1 });
 
-    // Quizzes purchased by this user
-    const purchases = await QuizPurchase.find({ buyer: id })
-      .populate('quiz', 'title price')
-      .sort({ createdAt: -1 });
-
-    const formattedPurchases = purchases.map((p: any) => ({
-      id: p._id,
-      quizTitle: p.quiz ? p.quiz.title : 'Deleted Quiz',
-      pricePaid: p.pricePaid,
-      date: p.createdAt
-    }));
-
     return res.status(200).json({
       success: true,
       userDetail: {
@@ -356,10 +373,8 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
         coins: user.coins,
         paidCoins: user.paidCoins ?? 0,
         bonusCoins: user.bonusCoins ?? 0,
-        salesCount: user.salesCount,
         createdAt: user.createdAt,
-        quizzesCreated,
-        purchases: formattedPurchases
+        quizzesCreated
       }
     });
   } catch (error: any) {

@@ -33,7 +33,7 @@ export const connectDB = async (): Promise<void> => {
           { description: /^Jackpot Room — Prize:/ }
         ]
       },
-      { $set: { isJackpot: true, isPublishedToMarketplace: false } }
+      { $set: { isJackpot: true } }
     );
 
     // Idempotent backfill: existing users with coins before paidCoins/bonusCoins
