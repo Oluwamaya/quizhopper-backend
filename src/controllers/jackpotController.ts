@@ -1,4 +1,5 @@
 import { Response } from 'express';
+import mongoose from 'mongoose';
 import { Quiz } from '../models/Quiz';
 import { GameSession } from '../models/GameSession';
 import { JackpotEntry } from '../models/JackpotEntry';
@@ -649,7 +650,9 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
     const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
 
     const baseOwnershipFilter: any = { isJackpot: true };
-    if (!req.isSuperAdmin) {
+    if (!req.isSuperAdmin && req.userId && mongoose.Types.ObjectId.isValid(req.userId)) {
+      baseOwnershipFilter.host = new mongoose.Types.ObjectId(req.userId);
+    } else if (!req.isSuperAdmin) {
       baseOwnershipFilter.host = req.userId;
     }
 
