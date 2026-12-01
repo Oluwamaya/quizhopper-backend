@@ -402,3 +402,33 @@ export const sendJackpotSuperAdminAlertEmail = async (params: {
     html: wrapEmailLayout('Super Admin Jackpot Oversight Alert', bodyHtml)
   });
 };
+
+export const sendPlatformAnnouncementEmail = async (params: {
+  to: string;
+  name: string;
+  message: string;
+  appUrl: string;
+}) => {
+  const safeMessageHtml = escapeHtml(params.message).replace(/\r?\n/g, '<br />');
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong>${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 16px;">Here is an important update from the <strong>Quiz Hopper</strong> team:</p>
+    <div style="background:#0e0920;border:1.5px solid #4c3a8a;border-radius:14px;padding:18px 20px;margin:0 0 22px;color:#edf2f7;font-size:15px;line-height:1.65;">
+      ${safeMessageHtml}
+    </div>
+    <div style="text-align:center;margin:0 0 18px;">
+      <a href="${escapeHtml(params.appUrl)}" style="display:inline-block;padding:13px 26px;background:linear-gradient(135deg,#0070f3 0%,#7928ca 100%);color:#ffffff;text-decoration:none;font-weight:700;border-radius:10px;">
+        Open Quiz Hopper
+      </a>
+    </div>
+    <p style="margin:0;font-size:12px;color:#a0aec0;">
+      Need help? Reply or write to <a href="mailto:support@quizhopper.online" style="color:#90cdf4;">support@quizhopper.online</a>.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: '📢 Quiz Hopper Announcement',
+    html: wrapEmailLayout('Platform Announcement', bodyHtml)
+  });
+};

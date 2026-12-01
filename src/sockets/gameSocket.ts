@@ -453,6 +453,27 @@ export const setupGameSockets = (io: Server) => {
           return socket.emit('error', { message: 'Only the host can start this game' });
         }
 
+        // Prevent starting a scheduled Jackpot / Creator event before its scheduled start time
+        if (session.isJackpot && session.jackpot?.scheduledAt) {
+          const scheduledMs = new Date(session.jackpot.scheduledAt).getTime();
+          const nowMs = Date.now();
+          if (!Number.isNaN(scheduledMs) && scheduledMs > nowMs) {
+            const remainingSec = Math.ceil((scheduledMs - nowMs) / 1000);
+            const days = Math.floor(remainingSec / 86400);
+            const hrs = Math.floor((remainingSec % 86400) / 3600);
+            const mins = Math.floor((remainingSec % 3600) / 60);
+            const secs = remainingSec % 60;
+            const parts: string[] = [];
+            if (days > 0) parts.push(`${days}d`);
+            if (hrs > 0 || days > 0) parts.push(`${hrs}h`);
+            if (mins > 0 || hrs > 0 || days > 0) parts.push(`${mins}m`);
+            parts.push(`${secs}s`);
+            return socket.emit('error', {
+              message: `This event is scheduled to start in ${parts.join(' ')}. You cannot start the quiz before the scheduled time.`
+            });
+          }
+        }
+
         const quiz = await Quiz.findById(session.quiz);
         if (!quiz || quiz.questions.length === 0) {
           return socket.emit('error', { message: 'Quiz questions not found' });
