@@ -87,27 +87,40 @@ export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
 
-    // Content Creators & Admins host/manage prize rooms and must NOT see the player
-    // Jackpot/Creator live feed or other creators' prize rooms to reserve seats.
+    // Admins manage rooms in Admin Desk and do not see player live feeds.
+    // Content Creators may see ONLY their own live Creator Room(s) as a read-only
+    // host preview — never other creators' rooms, never Jackpot rooms, and they
+    // can never reserve a seat or join as a player.
+    let isCreatorCaller = false;
     if (userId) {
       const caller = await User.findById(userId).select('isAdmin isSuperAdmin isCreator');
-      if (caller?.isCreator || caller?.isAdmin || caller?.isSuperAdmin) {
+      if (caller?.isAdmin || caller?.isSuperAdmin) {
         return res.status(200).json({ success: true, rooms: [], totalCount: 0 });
+      }
+      if (caller?.isCreator) {
+        isCreatorCaller = true;
       }
     }
 
-    // Everyone sees rooms in LOBBY. Authenticated players who already paid
+    // Everyone else sees rooms in LOBBY. Authenticated players who already paid
     // also see active (QUESTION_ACTIVE / SCOREBOARD) rooms they joined so they
     // can seamlessly re-enter if they closed their tab.
-    const filter: any = userId
+    const filter: any = isCreatorCaller
       ? {
           isJackpot: true,
-          $or: [
-            { state: 'LOBBY' },
-            { state: { $in: ['QUESTION_ACTIVE', 'SCOREBOARD'] }, 'players.userId': userId }
-          ]
+          host: userId,
+          'jackpot.roomCategory': 'creator',
+          state: { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }
         }
-      : { isJackpot: true, state: 'LOBBY' };
+      : userId
+        ? {
+            isJackpot: true,
+            $or: [
+              { state: 'LOBBY' },
+              { state: { $in: ['QUESTION_ACTIVE', 'SCOREBOARD'] }, 'players.userId': userId }
+            ]
+          }
+        : { isJackpot: true, state: 'LOBBY' };
 
     const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
     if (rawSearch) {

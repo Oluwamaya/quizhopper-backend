@@ -195,6 +195,7 @@ export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) =
     defaultTimeLimit: session.jackpot?.defaultTimeLimit ?? 15,
     scheduledAt: session.jackpot?.scheduledAt || null,
     hasJoined: Boolean(matchedPlayer),
+    isOwner: Boolean(currentUserId && String(session.host) === String(currentUserId)),
     myNickname: matchedPlayer?.nickname,
     myAvatar: matchedPlayer?.avatar,
     createdAt: session.createdAt
