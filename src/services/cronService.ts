@@ -3,6 +3,7 @@ import { GameSession } from '../models/GameSession';
 import { delRoomCache } from './redisService';
 import { clearRoomMemory, forceCloseActiveRoom } from '../sockets/gameSocket';
 import { cancelAndRefundJackpotRoom } from './jackpotService';
+import { reconcilePendingWithdrawals } from './withdrawalService';
 
 // Jackpot lobbies that sit unstarted for 60 minutes are auto-cancelled and
 // every paid player's entry coins are refunded automatically.
@@ -111,6 +112,11 @@ export const startSessionCleanupCron = (io: Server) => {
           console.log(`[Cron] Automatically closed inactive session room:${session.gamePin}. Reason: ${reason}`);
         }
       }
+
+      // Reconcile any withdrawals stuck in 'processing' > 10 mins against Paystack
+      await reconcilePendingWithdrawals(io).catch((wErr) =>
+        console.error('[Cron] Withdrawal reconciliation error:', wErr)
+      );
     } catch (err) {
       console.error('[Cron] Error running session cleanup:', err);
     }

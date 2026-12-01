@@ -8,6 +8,7 @@ import {
   subscribePush, 
   getVapidKey,
   register,
+  registerCreator,
   login,
   verifyEmail,
   resendVerificationEmail,
@@ -27,6 +28,7 @@ const router = Router();
 
 // Standard Auth Mappings
 router.post('/register', authLimiter, register);
+router.post('/register-creator', authLimiter, registerCreator);
 router.post('/login', authLimiter, login);
 router.post('/verify-email', authLimiter, verifyEmail);
 router.post('/resend-verification', authLimiter, resendVerificationEmail);

@@ -5,12 +5,13 @@ import { User } from '../models/User';
 
 const JWT_SECRET = env.JWT_SECRET;
 
-// Extend Request interface to include userId, userEmail, and admin flags
+// Extend Request interface to include userId, userEmail, and role flags
 export interface AuthRequest extends Request {
   userId?: string;
   userEmail?: string;
   isAdmin?: boolean;
   isSuperAdmin?: boolean;
+  isCreator?: boolean;
 }
 
 interface JwtPayload {

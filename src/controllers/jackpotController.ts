@@ -5,8 +5,10 @@ import { GameSession } from '../models/GameSession';
 import { JackpotEntry } from '../models/JackpotEntry';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
+import { getGlobalConfig } from '../models/AppConfig';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { sendServerError } from '../middlewares/errorHandler';
+import { deductUserCoinsAtomic } from '../utils/coinHelpers';
 import { generateQuizQuestions, isAiGenerationConfigured, QuizDifficulty } from '../services/aiQuizService';
 import {
   buildRandomizedQuestions,
@@ -139,21 +141,29 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Require phone number to be updated in profile before joining so admin
-    // always has full contact details to pay Top 5 winners manually.
+    // Require phone number to be updated in profile before joining
     const phoneDigits = (user.phone || '').replace(/\D/g, '');
     if (!user.phone || phoneDigits.length < 7) {
       return res.status(400).json({
         success: false,
         code: 'PHONE_REQUIRED',
-        message: 'Please add your phone number on your Profile page before joining a Jackpot Room.'
+        message: 'Please add your phone number on your Profile page before joining a prize room.'
       });
     }
 
     const session = await GameSession.findOne({ _id: id, isJackpot: true });
     if (!session || !session.jackpot) {
-      return res.status(404).json({ success: false, message: 'Jackpot Room not found' });
+      return res.status(404).json({ success: false, message: 'Prize room not found' });
     }
+
+    if (String(session.host) === String(user._id)) {
+      return res.status(403).json({
+        success: false,
+        message: 'You cannot join your own hosted room as a player.'
+      });
+    }
+
+    const isCreatorRoom = session.jackpot.roomCategory === 'creator';
 
     // Block duplicate joins — if this user already holds a paid seat, never
     // charge again and let the client know they are already registered.
@@ -266,33 +276,57 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       throw err;
     }
 
-    // Step 3: Atomically deduct coins from User wallet
+    // Step 3: Atomically deduct coins from User wallet.
+    // Paid Content Creator rooms strictly require purchased `paidCoins` (so free signup
+    // bonus coins cannot be converted into creator Naira payouts).
+    // Admin Jackpot rooms accept both `bonusCoins` (used first) and `paidCoins`.
     let remainingCoins = user.coins;
+    let remainingPaidCoins = user.paidCoins ?? user.coins;
+    let remainingBonusCoins = user.bonusCoins ?? 0;
     const io = req.app.get('socketio');
 
     if (entryCost > 0) {
-      const deductedUser = await User.findOneAndUpdate(
-        { _id: user._id, coins: { $gte: entryCost } },
-        { $inc: { coins: -entryCost } },
-        { new: true }
-      );
+      const deducted = await deductUserCoinsAtomic(String(user._id), entryCost, {
+        paidOnly: isCreatorRoom
+      });
 
-      if (!deductedUser) {
+      if (!deducted) {
         // Roll back seat & entry atomically
         await JackpotEntry.deleteOne({ _id: entry._id });
         await GameSession.updateOne(
           { _id: session._id, 'jackpot.paidSeatsCount': { $gt: 0 } },
           { $inc: { 'jackpot.paidSeatsCount': -1 } }
         );
-        const freshUser = await User.findById(user._id).select('coins');
+        const freshUser = await User.findById(user._id).select('coins paidCoins bonusCoins');
+        const totalCoinsNow = freshUser?.coins ?? 0;
+        const paidCoinsNow = freshUser?.paidCoins ?? 0;
+        if (isCreatorRoom && totalCoinsNow >= entryCost && paidCoinsNow < entryCost) {
+          return res.status(400).json({
+            success: false,
+            code: 'PAID_COINS_REQUIRED',
+            message: `Creator cash-prize rooms require purchased coins. Entry costs ${entryCost} paid coin(s), and you have ${paidCoinsNow} purchased coin(s) (${freshUser?.bonusCoins ?? 0} free bonus coin(s) can be used in Admin Jackpot rooms or normal games).`
+          });
+        }
         return res.status(400).json({
           success: false,
           code: 'INSUFFICIENT_COINS',
-          message: `Insufficient coins. Entry costs ${entryCost} coins, and you currently have ${freshUser?.coins ?? 0} coins.`
+          message: `Insufficient coins. Entry costs ${entryCost} coins, and you currently have ${isCreatorRoom ? paidCoinsNow : totalCoinsNow} ${isCreatorRoom ? 'purchased ' : ''}coins.`
         });
       }
 
-      remainingCoins = deductedUser.coins;
+      remainingCoins = deducted.coins;
+      remainingPaidCoins = deducted.paidCoins;
+      remainingBonusCoins = deducted.bonusCoins;
+
+      await JackpotEntry.updateOne(
+        { _id: entry._id },
+        {
+          $set: {
+            paidCoinsUsed: deducted.paidCoinsUsed,
+            bonusCoinsUsed: deducted.bonusCoinsUsed
+          }
+        }
+      );
 
       // Step 4: Record WalletTransaction with deterministic unique reference
       try {
@@ -301,9 +335,15 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
           type: 'jackpot_entry',
           amountMoney: 0,
           coinsChange: -entryCost,
-          description: `Joined Jackpot Room "${session.jackpot.title}" (${session.jackpot.prizeLabel})`,
+          description: `Joined ${isCreatorRoom ? 'Creator Room' : 'Jackpot Room'} "${session.jackpot.title}" (${session.jackpot.prizeLabel})`,
           reference: `jackpot_entry:${session._id}:${user._id}`,
-          status: 'completed'
+          status: 'completed',
+          metadata: {
+            sessionId: String(session._id),
+            roomCategory: isCreatorRoom ? 'creator' : 'jackpot',
+            paidCoinsUsed: deducted.paidCoinsUsed,
+            bonusCoinsUsed: deducted.bonusCoinsUsed
+          }
         });
         emitAdminTransaction(io, txn);
       } catch (txnErr: any) {
@@ -312,7 +352,11 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
         }
       }
 
-      emitWalletUpdate(io, String(user._id), { coins: remainingCoins });
+      emitWalletUpdate(io, String(user._id), {
+        coins: remainingCoins,
+        paidCoins: remainingPaidCoins,
+        bonusCoins: remainingBonusCoins
+      });
     }
 
     if (user.email) {
@@ -363,10 +407,17 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       players: playersList,
       chatEnabled: session.chatEnabled !== false,
       remainingCoins,
+      remainingPaidCoins,
+      remainingBonusCoins,
       jackpot: {
         id: String(session._id),
         title: session.jackpot.title,
         prizeLabel: session.jackpot.prizeLabel,
+        roomCategory: session.jackpot.roomCategory || 'jackpot',
+        hostHandle: session.jackpot.hostHandle || null,
+        winnerCount: session.jackpot.winnerCount || 1,
+        prizeBreakdown: session.jackpot.prizeBreakdown || [],
+        prizePoolEscrowNaira: session.jackpot.prizePoolEscrowNaira || 0,
         entryCostCoins: entryCost,
         playerLimit: session.playerLimit
       }
@@ -427,13 +478,15 @@ export const adminGenerateJackpotQuestions = async (req: AuthRequest, res: Respo
   }
 };
 
-// 4. ADMIN: Create and open a live Jackpot Room (no hosting coin charge for admin)
+// 4. ADMIN / CONTENT CREATOR: Create and open a live escrowed prize room (Jackpot or Creator)
 export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) => {
   try {
     const adminId = req.userId!;
     const {
       title,
       prizeLabel,
+      winnerCount,
+      prizeBreakdown,
       playerLimit,
       entryCostCoins,
       defaultTimeLimit,
@@ -444,9 +497,6 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
 
     if (!title || typeof title !== 'string' || !title.trim() || title.trim().length > MAX_TITLE_LENGTH) {
       return res.status(400).json({ success: false, message: `Title is required and must be under ${MAX_TITLE_LENGTH} characters` });
-    }
-    if (!prizeLabel || typeof prizeLabel !== 'string' || !prizeLabel.trim() || prizeLabel.trim().length > MAX_PRIZE_LABEL_LENGTH) {
-      return res.status(400).json({ success: false, message: `Jackpot prize label/amount is required and must be under ${MAX_PRIZE_LABEL_LENGTH} characters` });
     }
 
     const parsedLimit = Number(playerLimit);
@@ -463,6 +513,46 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     if (!Number.isInteger(parsedTimer) || parsedTimer < 5 || parsedTimer > 120) {
       return res.status(400).json({ success: false, message: 'Timer per question must be between 5 and 120 seconds' });
     }
+
+    // Validate winnerCount (1..5) and per-rank Naira prize breakdown
+    const parsedWinnerCount = winnerCount !== undefined
+      ? Number(winnerCount)
+      : (Array.isArray(prizeBreakdown) ? prizeBreakdown.length : 0);
+    if (!Number.isInteger(parsedWinnerCount) || parsedWinnerCount < 1 || parsedWinnerCount > 5) {
+      return res.status(400).json({ success: false, message: 'Number of winners must be between 1 and 5.' });
+    }
+
+    if (!Array.isArray(prizeBreakdown) || prizeBreakdown.length !== parsedWinnerCount) {
+      return res.status(400).json({
+        success: false,
+        message: `Please specify the Naira prize amount for all ${parsedWinnerCount} winner position(s).`
+      });
+    }
+
+    const cleanBreakdown: { rank: number; amountNaira: number }[] = [];
+    for (let i = 0; i < parsedWinnerCount; i++) {
+      const item = prizeBreakdown[i];
+      const amt = Math.round(Number(item?.amountNaira));
+      if (!Number.isFinite(amt) || amt < 100 || amt > 10_000_000) {
+        return res.status(400).json({
+          success: false,
+          message: `Prize amount for #${i + 1} winner must be at least ₦100 and at most ₦10,000,000.`
+        });
+      }
+      cleanBreakdown.push({ rank: i + 1, amountNaira: amt });
+    }
+
+    const prizePoolEscrowNaira = cleanBreakdown.reduce((sum, item) => sum + item.amountNaira, 0);
+    if (prizePoolEscrowNaira < 500 || prizePoolEscrowNaira > 25_000_000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Total cash prize pool must be between ₦500 and ₦25,000,000.'
+      });
+    }
+
+    const resolvedPrizeLabel = typeof prizeLabel === 'string' && prizeLabel.trim()
+      ? prizeLabel.trim().slice(0, MAX_PRIZE_LABEL_LENGTH)
+      : `₦${prizePoolEscrowNaira.toLocaleString('en-NG')} Cash Prize`;
 
     let parsedScheduledAt: Date | undefined;
     if (scheduledAt !== undefined && scheduledAt !== null && String(scheduledAt).trim() !== '') {
@@ -483,9 +573,46 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     }
 
     const adminUser = await User.findById(adminId);
-    if (!adminUser || (!adminUser.isAdmin && !adminUser.isSuperAdmin)) {
-      return res.status(403).json({ success: false, message: 'Admin privileges required' });
+    if (!adminUser || (!adminUser.isAdmin && !adminUser.isSuperAdmin && !adminUser.isCreator)) {
+      return res.status(403).json({ success: false, message: 'Admin or Content Creator privileges required' });
     }
+
+    const isCreatorHost = Boolean(adminUser.isCreator && !adminUser.isAdmin && !adminUser.isSuperAdmin);
+    const roomCategory: 'jackpot' | 'creator' = isCreatorHost ? 'creator' : 'jackpot';
+
+    // Free-entry (0-coin) Creator rooms pay the configurable Platform Hosting Fee upfront
+    // alongside the escrowed prize pool (both are 100% refunded if the room is cancelled).
+    const config = await getGlobalConfig();
+    const freeGiveawayFeePct = Number(config.creatorFreeGiveawayFeePercent ?? 5);
+    const platformFeeEscrowNaira = (isCreatorHost && parsedEntryCost === 0 && freeGiveawayFeePct > 0)
+      ? Math.round((prizePoolEscrowNaira * freeGiveawayFeePct) / 100)
+      : 0;
+
+    const totalUpfrontDebit = prizePoolEscrowNaira + platformFeeEscrowNaira;
+
+    // Atomically lock totalUpfrontDebit from host's Naira wallet BEFORE creating the room
+    const prevHost = await User.findOneAndUpdate(
+      { _id: adminId, balance: { $gte: totalUpfrontDebit } },
+      { $inc: { balance: -totalUpfrontDebit } },
+      { new: false }
+    );
+
+    if (!prevHost) {
+      const freshHost = await User.findById(adminId).select('balance');
+      const currentBal = Number(freshHost?.balance || 0);
+      const feeText = platformFeeEscrowNaira > 0
+        ? ` (₦${prizePoolEscrowNaira.toLocaleString('en-NG')} prize escrow + ₦${platformFeeEscrowNaira.toLocaleString('en-NG')} free-giveaway platform fee)`
+        : '';
+      return res.status(400).json({
+        success: false,
+        code: 'INSUFFICIENT_WALLET_BALANCE',
+        message: `Insufficient Naira wallet balance. You need ₦${totalUpfrontDebit.toLocaleString('en-NG')}${feeText} locked in escrow, but your wallet balance is ₦${currentBal.toLocaleString('en-NG')}. Please fund your wallet first.`
+      });
+    }
+
+    const hostBalanceBefore = Number(prevHost.balance || 0);
+    const hostBalanceAfterEscrow = hostBalanceBefore - prizePoolEscrowNaira;
+    const hostBalanceFinal = hostBalanceBefore - totalUpfrontDebit;
 
     const cleanQuestions = questions.map((q: any) => ({
       question: q.question.trim(),
@@ -494,57 +621,131 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       timeLimit: q.timeLimit !== undefined ? Math.floor(Number(q.timeLimit)) : parsedTimer
     }));
 
-    // Persist backing Quiz document (unpublished, owned by admin) so existing
-    // GameSession.quiz population and host history work seamlessly.
-    const quiz = await Quiz.create({
-      title: title.trim(),
-      description: `Jackpot Room — Prize: ${prizeLabel.trim()}`,
-      creator: adminId,
-      questions: cleanQuestions,
-      price: 0,
-      priceCoins: 0,
-      isPublishedToMarketplace: false,
-      isDefault: false,
-      isJackpot: true
-    });
+    const hostHandle = isCreatorHost
+      ? (adminUser.creatorHandle || adminUser.displayName)
+      : undefined;
+    const hostSocialPlatform = isCreatorHost ? (adminUser.creatorSocialPlatform || undefined) : undefined;
+    const hostSocialUrl = isCreatorHost ? (adminUser.creatorSocialUrl || undefined) : undefined;
 
-    const gamePin = await generateUniqueGamePin();
-    const randomizedQuestions = buildRandomizedQuestions(cleanQuestions, parsedTimer);
+    let quiz: any;
+    let session: any;
+    let gamePin: string;
+    let randomizedQuestions: any[];
 
-    const session = await GameSession.create({
-      gamePin,
-      host: adminId,
-      quiz: quiz._id,
-      state: 'LOBBY',
-      currentQuestionIndex: 0,
-      backgroundMusic: 'off',
-      playerLimit: parsedLimit,
-      chatEnabled: true,
-      players: [],
-      isJackpot: true,
-      jackpot: {
+    try {
+      // Persist backing Quiz document (unpublished, owned by host) so existing
+      // GameSession.quiz population and host history work seamlessly.
+      quiz = await Quiz.create({
         title: title.trim(),
-        prizeLabel: prizeLabel.trim(),
-        entryCostCoins: parsedEntryCost,
-        paidSeatsCount: 0,
-        defaultTimeLimit: parsedTimer,
-        ...(parsedScheduledAt ? { scheduledAt: parsedScheduledAt } : {}),
-        winners: []
-      },
-      randomizedQuestions
-    });
+        description: `${isCreatorHost ? 'Creator Room' : 'Jackpot Room'} — Prize: ${resolvedPrizeLabel}`,
+        creator: adminId,
+        questions: cleanQuestions,
+        price: 0,
+        priceCoins: 0,
+        isPublishedToMarketplace: false,
+        isDefault: false,
+        isJackpot: true
+      });
+
+      gamePin = await generateUniqueGamePin();
+      randomizedQuestions = buildRandomizedQuestions(cleanQuestions, parsedTimer);
+
+      session = await GameSession.create({
+        gamePin,
+        host: adminId,
+        quiz: quiz._id,
+        state: 'LOBBY',
+        currentQuestionIndex: 0,
+        backgroundMusic: 'off',
+        playerLimit: parsedLimit,
+        chatEnabled: true,
+        players: [],
+        isJackpot: true,
+        jackpot: {
+          title: title.trim(),
+          prizeLabel: resolvedPrizeLabel,
+          roomCategory,
+          ...(hostHandle ? { hostHandle } : {}),
+          ...(hostSocialPlatform ? { hostSocialPlatform } : {}),
+          ...(hostSocialUrl ? { hostSocialUrl } : {}),
+          winnerCount: parsedWinnerCount,
+          prizeBreakdown: cleanBreakdown,
+          prizePoolEscrowNaira,
+          platformFeeEscrowNaira,
+          escrowStatus: 'locked',
+          entryCostCoins: parsedEntryCost,
+          paidSeatsCount: 0,
+          defaultTimeLimit: parsedTimer,
+          ...(parsedScheduledAt ? { scheduledAt: parsedScheduledAt } : {}),
+          winners: []
+        },
+        randomizedQuestions
+      });
+    } catch (creationErr) {
+      // Atomic rollback of host escrow debit if room creation fails
+      await User.findByIdAndUpdate(adminId, { $inc: { balance: totalUpfrontDebit } }).catch((rbErr) => {
+        console.error('[EscrowRollback] Failed to rollback host balance:', rbErr);
+      });
+      throw creationErr;
+    }
+
+    const io = req.app.get('socketio');
+
+    // Record immutable escrow ledger entries
+    try {
+      const escrowTxn = await WalletTransaction.create({
+        user: adminId,
+        type: isCreatorHost ? 'creator_prize_escrow' : 'jackpot_prize_escrow',
+        amountMoney: -prizePoolEscrowNaira,
+        coinsChange: 0,
+        balanceBefore: hostBalanceBefore,
+        balanceAfter: hostBalanceAfterEscrow,
+        description: `Escrow locked for ${isCreatorHost ? 'Creator Room' : 'Jackpot Room'} "${session.jackpot.title}" (${parsedWinnerCount} winner${parsedWinnerCount > 1 ? 's' : ''})`,
+        reference: `${roomCategory}_escrow:${session._id}:${adminId}`,
+        status: 'completed',
+        metadata: {
+          sessionId: String(session._id),
+          roomCategory,
+          winnerCount: parsedWinnerCount,
+          prizeBreakdown: cleanBreakdown
+        }
+      });
+      emitAdminTransaction(io, escrowTxn);
+
+      if (platformFeeEscrowNaira > 0) {
+        const feeTxn = await WalletTransaction.create({
+          user: adminId,
+          type: 'creator_platform_fee',
+          amountMoney: -platformFeeEscrowNaira,
+          coinsChange: 0,
+          balanceBefore: hostBalanceAfterEscrow,
+          balanceAfter: hostBalanceFinal,
+          feeAmount: platformFeeEscrowNaira,
+          description: `Free-giveaway platform fee (${freeGiveawayFeePct}%) for "${session.jackpot.title}"`,
+          reference: `creator_platform_fee:${session._id}:${adminId}`,
+          status: 'completed',
+          metadata: {
+            sessionId: String(session._id),
+            feePercent: freeGiveawayFeePct
+          }
+        });
+        emitAdminTransaction(io, feeTxn);
+      }
+    } catch (txnErr) {
+      console.error('Escrow WalletTransaction error:', txnErr);
+    }
+
+    emitWalletUpdate(io, String(adminId), { balance: hostBalanceFinal });
 
     const sessionObj: any = session.toObject();
     sessionObj.hostDisplayName = adminUser.displayName;
     await registerActiveRoom(gamePin, sessionObj, quiz);
 
-    const io = req.app.get('socketio');
     emitJackpotLiveUpdate(io);
 
     // Dispatch role-aware ZeptoMail notifications asynchronously so creation returns immediately:
     // 1. All active non-admin users receive the Player Event Announcement (when notifyPlayers !== false).
-    // 2. If created by a Jackpot Admin (not Super Admin), Super Admin(s) receive a separate Oversight Alert.
-    //    If created by a Super Admin, Jackpot Admins are NOT notified.
+    // 2. If created by a Jackpot Admin or Content Creator (not Super Admin), Super Admin(s) receive an Oversight Alert.
     const shouldNotifyPlayers = notifyPlayers !== false;
     const creatorIsSuperAdmin = Boolean(adminUser.isSuperAdmin);
     const publicBaseUrl = env.CLIENT_URL.replace(/\/+$/, '');
@@ -584,7 +785,7 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
           }
         }
 
-        // Only alert Super Admins when a Jackpot Admin hosts/creates the event
+        // Alert Super Admins when a Jackpot Admin or Content Creator creates an event
         if (!creatorIsSuperAdmin) {
           const superAdmins = await User.find({
             isSuperAdmin: true,
@@ -596,7 +797,7 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
               sendJackpotSuperAdminAlertEmail({
                 to: sa.email,
                 superAdminName: sa.displayName || 'Super Admin',
-                hostName: adminUser.displayName,
+                hostName: hostHandle ? `${adminUser.displayName} (${hostHandle})` : adminUser.displayName,
                 hostEmail: adminUser.email,
                 roomTitle: session.jackpot!.title,
                 gamePin,
@@ -616,12 +817,22 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
 
     return res.status(201).json({
       success: true,
-      message: 'Jackpot Event published! Share your promo flyer or open the host lobby whenever you are ready.',
+      message: `${isCreatorHost ? 'Creator Event' : 'Jackpot Event'} published! ₦${prizePoolEscrowNaira.toLocaleString('en-NG')} prize pool locked in escrow.`,
+      remainingBalance: hostBalanceFinal,
       room: {
         id: String(session._id),
         gamePin,
         title: session.jackpot!.title,
         prizeLabel: session.jackpot!.prizeLabel,
+        roomCategory,
+        hostHandle: hostHandle || null,
+        hostSocialPlatform: hostSocialPlatform || null,
+        hostSocialUrl: hostSocialUrl || null,
+        winnerCount: parsedWinnerCount,
+        prizeBreakdown: cleanBreakdown,
+        prizePoolEscrowNaira,
+        platformFeeEscrowNaira,
+        escrowStatus: 'locked',
         entryCostCoins: session.jackpot!.entryCostCoins,
         playerLimit: session.playerLimit,
         totalQuestions: randomizedQuestions.length,
@@ -696,7 +907,7 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
         { $group: { _id: '$state', count: { $sum: 1 } } }
       ]),
       GameSession.find(queryFilter)
-        .populate('host', 'displayName email isSuperAdmin')
+        .populate('host', 'displayName email isSuperAdmin isCreator creatorHandle creatorSocialPlatform creatorSocialUrl')
         .sort({ createdAt: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
@@ -752,6 +963,16 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
         gamePin: s.gamePin,
         title: s.jackpot?.title || 'Jackpot Room',
         prizeLabel: s.jackpot?.prizeLabel || '',
+        roomCategory: s.jackpot?.roomCategory || 'jackpot',
+        hostHandle: s.jackpot?.hostHandle || hostObj?.creatorHandle || null,
+        hostSocialPlatform: s.jackpot?.hostSocialPlatform || hostObj?.creatorSocialPlatform || null,
+        hostSocialUrl: s.jackpot?.hostSocialUrl || hostObj?.creatorSocialUrl || null,
+        winnerCount: s.jackpot?.winnerCount || 1,
+        prizeBreakdown: s.jackpot?.prizeBreakdown || [],
+        prizePoolEscrowNaira: s.jackpot?.prizePoolEscrowNaira || 0,
+        platformFeeEscrowNaira: s.jackpot?.platformFeeEscrowNaira || 0,
+        escrowStatus: s.jackpot?.escrowStatus || 'none',
+        creatorRevenueNaira: s.jackpot?.creatorRevenueNaira || 0,
         entryCostCoins: s.jackpot?.entryCostCoins ?? 3,
         playerLimit: s.playerLimit,
         playersJoined: s.players.length,
@@ -819,6 +1040,14 @@ export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response)
         gamePin: session.gamePin,
         title: session.jackpot.title,
         prizeLabel: session.jackpot.prizeLabel,
+        roomCategory: session.jackpot.roomCategory || 'jackpot',
+        hostHandle: session.jackpot.hostHandle || null,
+        winnerCount: session.jackpot.winnerCount || 1,
+        prizeBreakdown: session.jackpot.prizeBreakdown || [],
+        prizePoolEscrowNaira: session.jackpot.prizePoolEscrowNaira || 0,
+        platformFeeEscrowNaira: session.jackpot.platformFeeEscrowNaira || 0,
+        escrowStatus: session.jackpot.escrowStatus || 'none',
+        creatorRevenueNaira: session.jackpot.creatorRevenueNaira || 0,
         entryCostCoins: session.jackpot.entryCostCoins,
         playerLimit: session.playerLimit,
         playersJoined: session.players.length,
@@ -882,13 +1111,22 @@ export const adminCancelJackpotRoom = async (req: AuthRequest, res: Response) =>
       'This Jackpot Room was cancelled by the admin. Any entry coins have been automatically refunded to your wallet.'
     );
 
+    const refundParts: string[] = [];
+    if (result.refundedCount > 0) {
+      refundParts.push(`refunded ${result.totalCoinsRefunded} coins to ${result.refundedCount} player(s)`);
+    }
+    if (result.escrowRefundedNaira > 0) {
+      refundParts.push(`returned ₦${result.escrowRefundedNaira.toLocaleString('en-NG')} escrow to host wallet`);
+    }
+
     return res.status(200).json({
       success: true,
-      message: result.refundedCount > 0
-        ? `Jackpot Room cancelled. Refunded ${result.totalCoinsRefunded} coins across ${result.refundedCount} player(s).`
-        : 'Jackpot Room cancelled.',
+      message: refundParts.length > 0
+        ? `Room cancelled — ${refundParts.join(' and ')}.`
+        : 'Room cancelled.',
       refundedCount: result.refundedCount,
-      totalCoinsRefunded: result.totalCoinsRefunded
+      totalCoinsRefunded: result.totalCoinsRefunded,
+      escrowRefundedNaira: result.escrowRefundedNaira
     });
   } catch (error: any) {
     return sendServerError(res, error, 'adminCancelJackpotRoom');

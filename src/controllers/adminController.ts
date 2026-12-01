@@ -29,7 +29,20 @@ export const getAdminConfig = async (req: AuthRequest, res: Response) => {
 // Update global system configuration (commission rate, player limit)
 export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
   try {
-    const { freeTierLimit, extraPlayerCoinCost, coinPrice, quizPriceCoins, signupCoinGift, aiGenerationCoinCost } = req.body;
+    const {
+      freeTierLimit,
+      extraPlayerCoinCost,
+      coinPrice,
+      quizPriceCoins,
+      signupCoinGift,
+      aiGenerationCoinCost,
+      withdrawalFeePercent,
+      minWithdrawalNaira,
+      maxWithdrawalNaira,
+      dailyWithdrawalLimitNaira,
+      creatorRevenueSharePercent,
+      creatorFreeGiveawayFeePercent
+    } = req.body;
     const config = await getGlobalConfig();
 
     if (freeTierLimit !== undefined) {
@@ -72,6 +85,58 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ success: false, message: 'AI generation coin cost must be between 0 and 1000' });
       }
       config.aiGenerationCoinCost = aiGenerationCoinCost;
+    }
+
+    if (withdrawalFeePercent !== undefined) {
+      const val = Number(withdrawalFeePercent);
+      if (!Number.isFinite(val) || val < 0 || val > 50) {
+        return res.status(400).json({ success: false, message: 'Withdrawal fee percentage must be between 0% and 50%' });
+      }
+      config.withdrawalFeePercent = val;
+    }
+
+    if (minWithdrawalNaira !== undefined) {
+      const val = Number(minWithdrawalNaira);
+      if (!Number.isFinite(val) || val < 100 || val > 1000000) {
+        return res.status(400).json({ success: false, message: 'Minimum withdrawal must be between ₦100 and ₦1,000,000' });
+      }
+      config.minWithdrawalNaira = Math.round(val);
+    }
+
+    if (maxWithdrawalNaira !== undefined) {
+      const val = Number(maxWithdrawalNaira);
+      if (!Number.isFinite(val) || val < 500 || val > 10000000) {
+        return res.status(400).json({ success: false, message: 'Maximum single withdrawal must be between ₦500 and ₦10,000,000' });
+      }
+      config.maxWithdrawalNaira = Math.round(val);
+    }
+
+    if (dailyWithdrawalLimitNaira !== undefined) {
+      const val = Number(dailyWithdrawalLimitNaira);
+      if (!Number.isFinite(val) || val < 500 || val > 20000000) {
+        return res.status(400).json({ success: false, message: 'Daily withdrawal limit must be between ₦500 and ₦20,000,000' });
+      }
+      config.dailyWithdrawalLimitNaira = Math.round(val);
+    }
+
+    if (creatorRevenueSharePercent !== undefined) {
+      const val = Number(creatorRevenueSharePercent);
+      if (!Number.isFinite(val) || val < 0 || val > 95) {
+        return res.status(400).json({ success: false, message: 'Creator revenue share must be between 0% and 95%' });
+      }
+      config.creatorRevenueSharePercent = val;
+    }
+
+    if (creatorFreeGiveawayFeePercent !== undefined) {
+      const val = Number(creatorFreeGiveawayFeePercent);
+      if (!Number.isFinite(val) || val < 0 || val > 50) {
+        return res.status(400).json({ success: false, message: 'Creator free-giveaway platform fee must be between 0% and 50%' });
+      }
+      config.creatorFreeGiveawayFeePercent = val;
+    }
+
+    if (config.minWithdrawalNaira > config.maxWithdrawalNaira) {
+      return res.status(400).json({ success: false, message: 'Minimum withdrawal cannot exceed maximum single withdrawal' });
     }
 
     config.updatedAt = new Date();
@@ -280,8 +345,15 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
         isPremium: user.isPremium,
         isAdmin: Boolean(user.isAdmin || user.isSuperAdmin),
         isSuperAdmin: Boolean(user.isSuperAdmin),
+        isCreator: Boolean(user.isCreator),
+        creatorHandle: user.creatorHandle || '',
+        creatorSocialPlatform: user.creatorSocialPlatform || '',
+        creatorSocialUrl: user.creatorSocialUrl || '',
+        creatorBio: user.creatorBio || '',
         balance: user.balance,
         coins: user.coins,
+        paidCoins: user.paidCoins ?? 0,
+        bonusCoins: user.bonusCoins ?? 0,
         salesCount: user.salesCount,
         createdAt: user.createdAt,
         quizzesCreated,
@@ -293,10 +365,10 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
   }
 };
 
-// Modify user flags (grant Premium, Toggle Admin / Super Admin, adjust balance/coins)
+// Modify user flags (grant Premium, Toggle Admin / Super Admin / Creator, adjust balance/coins)
 export const updateUserStatus = async (req: AuthRequest, res: Response) => {
   try {
-    const { targetUserId, isPremium, isAdmin, isSuperAdmin, status, balance, coins } = req.body;
+    const { targetUserId, isPremium, isAdmin, isSuperAdmin, isCreator, status, balance, coins } = req.body;
 
     if (!targetUserId) {
       return res.status(400).json({ success: false, message: 'Target User ID is required' });
@@ -324,6 +396,9 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
       // Promoting to Super Admin always grants Admin capabilities too
       if (isSuperAdmin) updateFields.isAdmin = true;
     }
+    if (isCreator !== undefined) {
+      updateFields.isCreator = !!isCreator;
+    }
     if (balance !== undefined) {
       const numericBalance = Number(balance);
       if (!Number.isFinite(numericBalance) || numericBalance < 0) {
@@ -337,6 +412,8 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ success: false, message: 'Coins must be a non-negative number' });
       }
       updateFields.coins = numericCoins;
+      updateFields.paidCoins = numericCoins;
+      updateFields.bonusCoins = 0;
     }
 
     const user = await User.findByIdAndUpdate(targetUserId, updateFields, { new: true });
@@ -394,41 +471,62 @@ export const getAllTransactions = async (req: AuthRequest, res: Response) => {
     const typeFilter = typeof req.query.type === 'string' && req.query.type !== 'all' ? req.query.type : undefined;
     const categoryFilter = typeof req.query.category === 'string' ? req.query.category : 'all';
 
+    const PRIZE_ROOM_TXN_TYPES = [
+      'jackpot_entry',
+      'jackpot_refund',
+      'jackpot_prize_escrow',
+      'jackpot_prize_win',
+      'jackpot_escrow_refund',
+      'creator_prize_escrow',
+      'creator_platform_fee',
+      'creator_prize_win',
+      'creator_revenue_share',
+      'creator_escrow_refund'
+    ];
+    const HOST_OWN_ESCROW_TYPES = [
+      'jackpot_prize_escrow',
+      'jackpot_escrow_refund',
+      'creator_prize_escrow',
+      'creator_platform_fee',
+      'creator_revenue_share',
+      'creator_escrow_refund'
+    ];
+
     const filter: any = {};
     if (!req.isSuperAdmin) {
-      // Jackpot Admins only see Jackpot transactions (entries & refunds) for
-      // Jackpot rooms THEY created — never Super Admin's or other admins' rooms,
-      // and never users' private Paystack deposits or normal hosting history.
+      // Jackpot Admins and Content Creators only see transactions tied to their own hosted rooms:
+      // - Player entry/refund records referencing their own room IDs
+      // - Their own escrow debits, platform fees, escrow refunds, and creator revenue share credits
       const ownJackpotSessions = await GameSession.find({
         isJackpot: true,
         host: req.userId
       }).select('_id');
 
-      if (ownJackpotSessions.length === 0) {
-        return res.status(200).json({
-          success: true,
-          transactions: [],
-          page,
-          limit,
-          totalCount: 0,
-          totalPages: 1
+      const ownConditions: any[] = [
+        { user: req.userId, type: { $in: HOST_OWN_ESCROW_TYPES } }
+      ];
+
+      if (ownJackpotSessions.length > 0) {
+        const ownSessionIdsPattern = ownJackpotSessions.map((s) => String(s._id)).join('|');
+        ownConditions.push({
+          type: { $in: ['jackpot_entry', 'jackpot_refund'] },
+          reference: { $regex: `^jackpot_(entry|refund):(${ownSessionIdsPattern}):` }
         });
       }
 
-      const ownSessionIdsPattern = ownJackpotSessions.map((s) => String(s._id)).join('|');
-      filter.reference = { $regex: `^jackpot_(entry|refund):(${ownSessionIdsPattern}):` };
-
-      if (typeFilter === 'jackpot_entry' || typeFilter === 'jackpot_refund') {
-        filter.type = typeFilter;
+      if (typeFilter) {
+        filter.$and = [{ $or: ownConditions }, { type: typeFilter }];
       } else {
-        filter.type = { $in: ['jackpot_entry', 'jackpot_refund'] };
+        filter.$or = ownConditions;
       }
     } else if (typeFilter) {
       filter.type = typeFilter;
     } else if (categoryFilter === 'jackpot') {
-      filter.type = { $in: ['jackpot_entry', 'jackpot_refund'] };
+      filter.type = { $in: PRIZE_ROOM_TXN_TYPES };
+    } else if (categoryFilter === 'withdrawals') {
+      filter.type = { $in: ['withdrawal', 'withdrawal_refund'] };
     } else if (categoryFilter === 'normal') {
-      filter.type = { $nin: ['jackpot_entry', 'jackpot_refund'] };
+      filter.type = { $nin: [...PRIZE_ROOM_TXN_TYPES, 'withdrawal', 'withdrawal_refund'] };
     }
 
     const totalCount = await WalletTransaction.countDocuments(filter);

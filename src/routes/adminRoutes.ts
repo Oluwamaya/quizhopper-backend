@@ -10,17 +10,17 @@ import {
   getAllTransactions
 } from '../controllers/adminController';
 import { protect } from '../middlewares/authMiddleware';
-import { adminProtect, superAdminProtect } from '../middlewares/adminMiddleware';
+import { prizeHostProtect, superAdminProtect } from '../middlewares/adminMiddleware';
 
 const router = Router();
 
 // All admin routes require authentication
 router.use(protect);
 
-// Allowed for both Jackpot Admins and Super Admins
-router.get('/config', adminProtect, getAdminConfig);
-// Transactions: Super Admin sees all; Jackpot Admin is strictly scoped to jackpot_entry/jackpot_refund in controller
-router.get('/transactions', adminProtect, getAllTransactions);
+// Allowed for Super Admins, Jackpot Admins, and Content Creators
+router.get('/config', prizeHostProtect, getAdminConfig);
+// Transactions: Super Admin sees all; Jackpot Admin & Creators strictly scoped to their own rooms' transactions
+router.get('/transactions', prizeHostProtect, getAllTransactions);
 
 // Everything below is strictly Super Admin only (main engine control room)
 router.use(superAdminProtect);

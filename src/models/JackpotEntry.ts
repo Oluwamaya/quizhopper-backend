@@ -6,6 +6,8 @@ export interface IJackpotEntry extends Document {
   nickname: string;
   avatar: string;
   coinsPaid: number;
+  paidCoinsUsed: number;
+  bonusCoinsUsed: number;
   status: 'paid' | 'refunded';
   paidAt: Date;
   refundedAt?: Date;
@@ -17,6 +19,8 @@ const JackpotEntrySchema = new Schema<IJackpotEntry>({
   nickname: { type: String, required: true, maxlength: 32 },
   avatar: { type: String, required: true, maxlength: 1000 },
   coinsPaid: { type: Number, required: true, min: 0 },
+  paidCoinsUsed: { type: Number, default: 0, min: 0 },
+  bonusCoinsUsed: { type: Number, default: 0, min: 0 },
   status: { type: String, enum: ['paid', 'refunded'], default: 'paid' },
   paidAt: { type: Date, default: Date.now },
   refundedAt: { type: Date }

@@ -72,7 +72,7 @@ router.get('/ticket/:guestId', optionalAuth, async (req: AuthRequest, res: Respo
         email: accountEmail || rawEmail || undefined,
         messages: [{
           sender: 'admin',
-          text: `Hello ${displayName}! Welcome to QuizHopper live support. Please type your complaint or upload your payment screenshots below.`,
+          text: `Hello ${displayName}! Welcome to QuizHopper Live Support. Pick a quick topic below or describe your issue (bank withdrawals, Transaction PIN, Paystack deposits, Jackpot/Creator rooms, or account help) — you can also attach screenshots directly.`,
           createdAt: new Date()
         }],
         status: 'open'
@@ -85,6 +85,92 @@ router.get('/ticket/:guestId', optionalAuth, async (req: AuthRequest, res: Respo
     return res.status(200).json({ success: true, ticket });
   } catch (err: any) {
     return sendServerError(res, err, 'GET /support/ticket/:guestId');
+  }
+});
+
+// 1b. Signed-in In-App Support Center: Lodge a structured complaint directly into the user's ticket
+router.post('/complaint', protect, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const { category, subject, reference, message, attachmentUrl } = req.body || {};
+
+    const cleanCategory = typeof category === 'string' ? category.trim().slice(0, 60) : 'General Support';
+    const cleanSubject = typeof subject === 'string' ? subject.trim().slice(0, 120) : '';
+    const cleanRef = typeof reference === 'string' ? reference.trim().slice(0, 100) : '';
+    const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 1600) : '';
+    const cleanAttachment = typeof attachmentUrl === 'string' && attachmentUrl.trim() ? attachmentUrl.trim().slice(0, 600) : undefined;
+
+    if (!cleanMessage && !cleanAttachment) {
+      return res.status(400).json({ success: false, message: 'Please describe your complaint or attach a screenshot.' });
+    }
+
+    const user = await User.findById(userId).select('displayName email');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User account not found' });
+    }
+
+    const effectiveGuestId = `user_${userId}`;
+    let ticket = await SupportTicket.findOne({ guestId: effectiveGuestId });
+
+    if (!ticket) {
+      ticket = await SupportTicket.create({
+        guestId: effectiveGuestId,
+        userId: user._id,
+        displayName: user.displayName,
+        email: user.email,
+        messages: [{
+          sender: 'admin',
+          text: `Hello ${user.displayName}! Welcome to QuizHopper Support Center. Our team has received your complaint and will reply right here.`,
+          createdAt: new Date()
+        }],
+        status: 'open',
+        adminUnread: true
+      });
+    }
+
+    const lines: string[] = [];
+    lines.push(`[${cleanCategory || 'Support'}]${cleanSubject ? ` ${cleanSubject}` : ''}`);
+    if (cleanRef) lines.push(`Reference: ${cleanRef}`);
+    if (cleanMessage) lines.push('', cleanMessage);
+
+    const formattedText = lines.join('\n').slice(0, 2000);
+    const newMsg = {
+      sender: 'user' as const,
+      text: formattedText,
+      ...(cleanAttachment ? { attachmentUrl: cleanAttachment } : {}),
+      createdAt: new Date()
+    };
+
+    ticket.messages.push(newMsg);
+    ticket.status = 'open';
+    ticket.adminUnread = true;
+    if (!ticket.email && user.email) ticket.email = user.email;
+    await ticket.save();
+
+    const io = req.app.get('socketio');
+    if (io) {
+      const savedMsg = ticket.messages[ticket.messages.length - 1];
+      io.to(`support:${effectiveGuestId}`).emit('support_message', {
+        guestId: effectiveGuestId,
+        message: savedMsg
+      });
+      io.to('support_admins').emit('support_ticket_updated', {
+        guestId: effectiveGuestId,
+        displayName: ticket.displayName,
+        status: ticket.status,
+        adminUnread: ticket.adminUnread,
+        lastMessage: formattedText,
+        updatedAt: ticket.updatedAt
+      });
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: 'Complaint submitted! Our support team will reply right here in your live thread.',
+      ticket
+    });
+  } catch (err: any) {
+    return sendServerError(res, err, 'POST /support/complaint');
   }
 });
 

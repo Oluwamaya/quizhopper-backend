@@ -9,7 +9,7 @@ import {
   adminCancelJackpotRoom
 } from '../controllers/jackpotController';
 import { optionalAuth, protect } from '../middlewares/authMiddleware';
-import { adminProtect } from '../middlewares/adminMiddleware';
+import { prizeHostProtect } from '../middlewares/adminMiddleware';
 import { aiGenerationLimiter } from '../middlewares/rateLimiters';
 
 const router = Router();
@@ -18,11 +18,11 @@ const router = Router();
 router.get('/live', optionalAuth, getLiveJackpotRooms);
 router.post('/:id/join', protect, joinJackpotRoom);
 
-// Admin-only Jackpot management
-router.post('/admin/generate-ai', protect, adminProtect, aiGenerationLimiter, adminGenerateJackpotQuestions);
-router.post('/admin/create', protect, adminProtect, adminCreateJackpotRoom);
-router.get('/admin/rooms', protect, adminProtect, adminListJackpotRooms);
-router.get('/admin/rooms/:id', protect, adminProtect, adminGetJackpotRoomDetail);
-router.post('/admin/rooms/:id/cancel', protect, adminProtect, adminCancelJackpotRoom);
+// Admin & Content Creator Jackpot/Prize Room management (strictly scoped to own rooms for non-Super-Admin)
+router.post('/admin/generate-ai', protect, prizeHostProtect, aiGenerationLimiter, adminGenerateJackpotQuestions);
+router.post('/admin/create', protect, prizeHostProtect, adminCreateJackpotRoom);
+router.get('/admin/rooms', protect, prizeHostProtect, adminListJackpotRooms);
+router.get('/admin/rooms/:id', protect, prizeHostProtect, adminGetJackpotRoomDetail);
+router.post('/admin/rooms/:id/cancel', protect, prizeHostProtect, adminCancelJackpotRoom);
 
 export default router;

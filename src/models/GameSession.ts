@@ -23,6 +23,11 @@ export interface IPlayer {
   mutedInChat?: boolean;
 }
 
+export interface IPrizeRankAllocation {
+  rank: number;
+  amountNaira: number;
+}
+
 export interface IJackpotWinner {
   rank: number;
   userId?: Schema.Types.ObjectId | string;
@@ -34,11 +39,24 @@ export interface IJackpotWinner {
   score: number;
   totalAnswerTimeMs: number;
   finishedAt: Date;
+  prizeNaira?: number;
+  payoutCredited?: boolean;
 }
 
 export interface IJackpotMeta {
   title: string;
   prizeLabel: string;
+  roomCategory?: 'jackpot' | 'creator';
+  hostHandle?: string;
+  hostSocialPlatform?: string;
+  hostSocialUrl?: string;
+  winnerCount?: number;
+  prizeBreakdown?: IPrizeRankAllocation[];
+  prizePoolEscrowNaira?: number;
+  platformFeeEscrowNaira?: number;
+  escrowStatus?: 'none' | 'locked' | 'settled' | 'refunded';
+  payoutProcessedAt?: Date;
+  creatorRevenueNaira?: number;
   entryCostCoins: number;
   paidSeatsCount: number;
   defaultTimeLimit: number;
@@ -90,6 +108,11 @@ const PlayerSchema = new Schema<IPlayer>({
   mutedInChat: { type: Boolean, default: false }
 });
 
+const PrizeRankAllocationSchema = new Schema<IPrizeRankAllocation>({
+  rank: { type: Number, required: true, min: 1, max: 5 },
+  amountNaira: { type: Number, required: true, min: 0 }
+}, { _id: false });
+
 const JackpotWinnerSchema = new Schema<IJackpotWinner>({
   rank: { type: Number, required: true },
   userId: { type: Schema.Types.ObjectId, ref: 'User' },
@@ -100,12 +123,25 @@ const JackpotWinnerSchema = new Schema<IJackpotWinner>({
   avatar: { type: String, required: true },
   score: { type: Number, required: true },
   totalAnswerTimeMs: { type: Number, required: true },
-  finishedAt: { type: Date, required: true }
+  finishedAt: { type: Date, required: true },
+  prizeNaira: { type: Number, default: 0 },
+  payoutCredited: { type: Boolean, default: false }
 }, { _id: false });
 
 const JackpotMetaSchema = new Schema<IJackpotMeta>({
   title: { type: String, required: true, maxlength: 120 },
   prizeLabel: { type: String, required: true, maxlength: 120 },
+  roomCategory: { type: String, enum: ['jackpot', 'creator'], default: 'jackpot' },
+  hostHandle: { type: String, maxlength: 40 },
+  hostSocialPlatform: { type: String, maxlength: 40 },
+  hostSocialUrl: { type: String, maxlength: 250 },
+  winnerCount: { type: Number, default: 5, min: 1, max: 5 },
+  prizeBreakdown: [PrizeRankAllocationSchema],
+  prizePoolEscrowNaira: { type: Number, default: 0, min: 0 },
+  platformFeeEscrowNaira: { type: Number, default: 0, min: 0 },
+  escrowStatus: { type: String, enum: ['none', 'locked', 'settled', 'refunded'], default: 'none' },
+  payoutProcessedAt: { type: Date },
+  creatorRevenueNaira: { type: Number, default: 0, min: 0 },
   entryCostCoins: { type: Number, required: true, default: 3, min: 0 },
   paidSeatsCount: { type: Number, default: 0, min: 0 },
   defaultTimeLimit: { type: Number, default: 15, min: 5, max: 120 },

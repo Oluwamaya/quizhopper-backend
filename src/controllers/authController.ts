@@ -190,7 +190,52 @@ const validatePhone = (raw: unknown): { valid: boolean; value: string; error?: s
   return { valid: true, value: trimmed };
 };
 
-const serializeAuthUser = (user: any, hasPasswordOverride?: boolean) => ({
+const ALLOWED_SOCIAL_PLATFORMS = new Set([
+  'Instagram',
+  'TikTok',
+  'X (Twitter)',
+  'YouTube',
+  'Facebook',
+  'Twitch',
+  'Snapchat',
+  'LinkedIn',
+  'Other'
+]);
+
+const validateSocialUrl = (raw: unknown): { valid: boolean; value: string; error?: string } => {
+  if (raw === undefined || raw === null || raw === '') {
+    return { valid: true, value: '' };
+  }
+  if (typeof raw !== 'string') {
+    return { valid: false, value: '', error: 'Invalid social media URL format.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: true, value: '' };
+  if (trimmed.length > 250) {
+    return { valid: false, value: '', error: 'Social media URL must be under 250 characters.' };
+  }
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { valid: false, value: '', error: 'Social media URL must start with https://' };
+    }
+    if (!parsed.hostname || !parsed.hostname.includes('.')) {
+      return { valid: false, value: '', error: 'Please enter a valid social media profile URL (e.g. https://instagram.com/yourhandle).' };
+    }
+    return { valid: true, value: parsed.toString() };
+  } catch {
+    return { valid: false, value: '', error: 'Please enter a valid social media profile URL (e.g. https://instagram.com/yourhandle).' };
+  }
+};
+
+const normalizeCreatorHandle = (raw: unknown): string => {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim().replace(/^@+/, '').replace(/\s+/g, '').slice(0, 38);
+  return cleaned ? `@${cleaned}` : '';
+};
+
+const serializeAuthUser = (user: any, hasPasswordOverride?: boolean, hasPinOverride?: boolean) => ({
   id: user._id,
   displayName: user.displayName,
   email: user.email,
@@ -201,10 +246,22 @@ const serializeAuthUser = (user: any, hasPasswordOverride?: boolean) => ({
   isPremium: user.isPremium,
   isAdmin: Boolean(user.isAdmin || user.isSuperAdmin),
   isSuperAdmin: Boolean(user.isSuperAdmin),
-  balance: user.balance,
+  isCreator: Boolean(user.isCreator),
+  creatorHandle: user.creatorHandle || '',
+  creatorSocialPlatform: user.creatorSocialPlatform || '',
+  creatorSocialUrl: user.creatorSocialUrl || '',
+  creatorBio: user.creatorBio || '',
+  balance: user.balance || 0,
   coins: user.coins || 0,
+  paidCoins: user.paidCoins ?? 0,
+  bonusCoins: user.bonusCoins ?? 0,
   salesCount: user.salesCount,
   hasGoogle: Boolean(user.googleId),
+  hasTransactionPin:
+    hasPinOverride !== undefined
+      ? hasPinOverride
+      : Boolean(user.transactionPinSetAt || user.transactionPinHash),
+  savedBankAccounts: Array.isArray(user.savedBankAccounts) ? user.savedBankAccounts : [],
   ...(hasPasswordOverride !== undefined
     ? { hasPassword: hasPasswordOverride }
     : (user.password !== undefined ? { hasPassword: Boolean(user.password) } : {}))
@@ -349,6 +406,8 @@ export const register = async (req: Request, res: Response) => {
       isPremium: false,
       balance: 0,
       coins: config.signupCoinGift,
+      paidCoins: 0,
+      bonusCoins: config.signupCoinGift,
       salesCount: 0
     });
 
@@ -389,6 +448,186 @@ export const register = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     return sendServerError(res, error, 'register');
+  }
+};
+
+// 1b. Dedicated Content Creator Registration (captures social handle, platform & URL for flyers)
+export const registerCreator = async (req: Request, res: Response) => {
+  try {
+    const {
+      displayName,
+      email,
+      password,
+      phone,
+      creatorHandle,
+      creatorSocialPlatform,
+      creatorSocialUrl,
+      creatorBio
+    } = req.body || {};
+
+    if (!displayName || !email || !password) {
+      return res.status(400).json({ success: false, message: 'Display name, email, and password are required.' });
+    }
+    if (typeof displayName !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ success: false, message: 'Invalid input format.' });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
+    }
+    if (!isPasswordStrongEnough(password)) {
+      return res.status(400).json({ success: false, message: 'Password must be at least 8 characters long.' });
+    }
+    if (displayName.trim().length < 2 || displayName.trim().length > 32) {
+      return res.status(400).json({ success: false, message: 'Display name must be between 2 and 32 characters.' });
+    }
+
+    const phoneCheck = validatePhone(phone);
+    if (!phoneCheck.valid) {
+      return res.status(400).json({ success: false, message: phoneCheck.error });
+    }
+
+    const normalizedHandle = normalizeCreatorHandle(creatorHandle);
+    if (!normalizedHandle || normalizedHandle.length < 2) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide your social media handle / username (e.g. @yourhandle) so it can appear on your promo flyers.'
+      });
+    }
+
+    const cleanPlatform = typeof creatorSocialPlatform === 'string' && ALLOWED_SOCIAL_PLATFORMS.has(creatorSocialPlatform.trim())
+      ? creatorSocialPlatform.trim()
+      : '';
+    if (!cleanPlatform) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select your primary social media platform (Instagram, TikTok, YouTube, X, Facebook, etc.).'
+      });
+    }
+
+    const urlCheck = validateSocialUrl(creatorSocialUrl);
+    if (!urlCheck.valid || !urlCheck.value) {
+      return res.status(400).json({
+        success: false,
+        message: urlCheck.error || 'Please provide your social media profile link (URL) for your promo flyers.'
+      });
+    }
+
+    const cleanBio = typeof creatorBio === 'string' ? creatorBio.trim().slice(0, 180) : '';
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const canonical = canonicalizeEmail(normalizedEmail);
+    const clientIp = getClientIp(req);
+
+    const usernameTaken = await User.findOne({ displayName: displayName.trim() });
+    if (usernameTaken) {
+      return res.status(400).json({ success: false, message: 'Display name is already taken. Please choose another.' });
+    }
+
+    const userExists = await User.findOne({
+      $or: [
+        { email: { $regex: `^${escapeRegex(normalizedEmail)}$`, $options: 'i' } },
+        { canonicalEmail: canonical }
+      ]
+    }).select('+password');
+
+    if (userExists) {
+      if (!userExists.password && userExists.googleId) {
+        return res.status(409).json({
+          success: false,
+          code: 'NEEDS_PASSWORD_SETUP',
+          message: 'An account with this email already exists via Google Sign-In. Please sign in and contact support to enable Creator access.'
+        });
+      }
+      if (userExists.status === 'pending' || userExists.emailVerified === false) {
+        return res.status(409).json({
+          success: false,
+          code: 'EMAIL_NOT_VERIFIED',
+          email: userExists.email,
+          message: 'This email is already registered and awaiting verification. Check your inbox for your 6-digit code.'
+        });
+      }
+      return res.status(400).json({ success: false, message: 'Email address is already in use.' });
+    }
+
+    const ipCheck = await checkSignupIpEligibility(clientIp);
+    if (!ipCheck.allowed) {
+      return res.status(429).json({
+        success: false,
+        code: 'IP_SIGNUP_LIMIT',
+        message: ipCheck.message
+      });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(password, salt);
+
+    const isFirstUser = (await User.countDocuments()) === 0;
+    const config = await getGlobalConfig();
+
+    const user = await User.create({
+      displayName: displayName.trim(),
+      email: normalizedEmail,
+      canonicalEmail: canonical,
+      phone: phoneCheck.value || undefined,
+      password: hashedPassword,
+      status: isFirstUser ? 'active' : 'pending',
+      emailVerified: isFirstUser,
+      signupIp: clientIp || undefined,
+      lastLoginIp: clientIp || undefined,
+      lastActiveAt: new Date(),
+      avatarUrl: `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(displayName)}`,
+      isAdmin: isFirstUser,
+      isSuperAdmin: isFirstUser,
+      isCreator: true,
+      creatorHandle: normalizedHandle,
+      creatorSocialPlatform: cleanPlatform,
+      creatorSocialUrl: urlCheck.value,
+      creatorBio: cleanBio || undefined,
+      isPremium: false,
+      balance: 0,
+      coins: config.signupCoinGift,
+      paidCoins: 0,
+      bonusCoins: config.signupCoinGift,
+      salesCount: 0
+    });
+
+    if (config.signupCoinGift > 0) {
+      await WalletTransaction.create({
+        user: user._id,
+        type: 'signup_bonus',
+        coinsChange: config.signupCoinGift,
+        amountMoney: 0,
+        description: `Creator welcome bonus: ${config.signupCoinGift} free hosting coins`,
+        status: 'completed'
+      });
+    }
+
+    if (!isFirstUser) {
+      const challenge = await issueEmailVerificationChallenge(user);
+      return res.status(201).json({
+        success: true,
+        requiresEmailVerification: true,
+        isCreator: true,
+        email: normalizedEmail,
+        emailDelivery: challenge.emailSent ? 'sent' : 'console',
+        message: challenge.emailSent
+          ? 'Creator account created! Check your email for the 6-digit verification code to activate your Creator Desk.'
+          : 'Creator account created! Enter the 6-digit verification code to activate your Creator Desk.',
+        ...(!env.isProduction && !challenge.emailSent
+          ? { devVerifyUrl: challenge.verifyLink, devCode: challenge.rawCode }
+          : {})
+      });
+    }
+
+    const token = await sendTokenResponse(user, 201, res, req);
+
+    return res.status(201).json({
+      success: true,
+      token,
+      user: serializeAuthUser(user)
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'registerCreator');
   }
 };
 
@@ -623,7 +862,7 @@ export const adminLogin = async (req: Request, res: Response) => {
 // 4. Update Profile (DisplayName/Username + Phone number)
 export const updateProfile = async (req: AuthRequest, res: Response) => {
   try {
-    const { displayName, phone } = req.body;
+    const { displayName, phone, creatorHandle } = req.body;
     const userId = req.userId;
 
     const updateFields: Record<string, any> = {};
@@ -659,6 +898,34 @@ export const updateProfile = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ success: false, message: phoneCheck.error });
       }
       updateFields.phone = phoneCheck.value;
+    }
+
+    if (creatorHandle !== undefined) {
+      if (typeof creatorHandle !== 'string') {
+        return res.status(400).json({ success: false, message: 'Creator handle must be text' });
+      }
+      const cleanedHandle = creatorHandle.trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 32);
+      updateFields.creatorHandle = cleanedHandle ? `@${cleanedHandle}` : '';
+    }
+
+    if (req.body.creatorSocialPlatform !== undefined) {
+      const rawPlat = typeof req.body.creatorSocialPlatform === 'string' ? req.body.creatorSocialPlatform.trim() : '';
+      if (rawPlat && !ALLOWED_SOCIAL_PLATFORMS.has(rawPlat)) {
+        return res.status(400).json({ success: false, message: 'Unsupported social media platform selected' });
+      }
+      updateFields.creatorSocialPlatform = rawPlat;
+    }
+
+    if (req.body.creatorSocialUrl !== undefined) {
+      const urlCheck = validateSocialUrl(req.body.creatorSocialUrl);
+      if (!urlCheck.valid) {
+        return res.status(400).json({ success: false, message: urlCheck.error });
+      }
+      updateFields.creatorSocialUrl = urlCheck.value;
+    }
+
+    if (req.body.creatorBio !== undefined) {
+      updateFields.creatorBio = typeof req.body.creatorBio === 'string' ? req.body.creatorBio.trim().slice(0, 180) : '';
     }
 
     if (Object.keys(updateFields).length === 0) {
@@ -982,6 +1249,8 @@ export const devLogin = async (req: Request, res: Response) => {
         isSuperAdmin: isFirst,
         balance: 0,
         coins: config.signupCoinGift,
+      paidCoins: 0,
+      bonusCoins: config.signupCoinGift,
         salesCount: 0
       });
 
@@ -1025,14 +1294,14 @@ export const subscribePush = async (req: AuthRequest, res: Response) => {
 // Get current logged-in user profile
 export const getMe = async (req: AuthRequest, res: Response) => {
   try {
-    const user = await User.findById(req.userId).select('+password');
+    const user = await User.findById(req.userId).select('+password +transactionPinHash');
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
     return res.status(200).json({
       success: true,
-      user: serializeAuthUser(user, Boolean(user.password))
+      user: serializeAuthUser(user, Boolean(user.password), Boolean(user.transactionPinHash))
     });
   } catch (error: any) {
     return sendServerError(res, error, 'getMe');
@@ -1077,7 +1346,7 @@ export const buyCoins = async (req: AuthRequest, res: Response) => {
     // read-check-then-save() is unsafe under concurrent requests.
     const user = await User.findOneAndUpdate(
       { _id: req.userId, balance: { $gte: totalCost } },
-      { $inc: { balance: -totalCost, coins: amount } },
+      { $inc: { balance: -totalCost, coins: amount, paidCoins: amount } },
       { new: true }
     );
 
@@ -1092,17 +1361,27 @@ export const buyCoins = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Log Wallet Transaction
+    const balanceAfter = user.balance;
+    const balanceBefore = balanceAfter + totalCost;
+
+    // Log Wallet Transaction with before/after Naira snapshot
     const txn = await WalletTransaction.create({
       user: user._id,
       type: 'buy_coins',
       amountMoney: -totalCost,
       coinsChange: amount,
+      balanceBefore,
+      balanceAfter,
       description: `Purchased ${amount} Hosting Coins (₦ ${totalCost.toLocaleString()})`,
       status: 'completed'
     });
     emitAdminTransaction(req.app.get('socketio'), txn);
-    emitWalletUpdate(req.app.get('socketio'), String(user._id), { coins: user.coins, balance: user.balance });
+    emitWalletUpdate(req.app.get('socketio'), String(user._id), {
+      coins: user.coins,
+      paidCoins: user.paidCoins,
+      bonusCoins: user.bonusCoins,
+      balance: user.balance
+    });
 
     return res.status(200).json({
       success: true,

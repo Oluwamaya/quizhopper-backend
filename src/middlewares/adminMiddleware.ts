@@ -5,18 +5,37 @@ import { sendServerError } from './errorHandler';
 
 // Allows either a Jackpot Admin (`isAdmin`) OR a Super Admin (`isSuperAdmin`).
 // Attaches `req.isAdmin` and `req.isSuperAdmin` so downstream handlers (like
-// Jackpot room listing) can strip user PII for non-Super-Admin accounts.
+// Jackpot room listing) can scope data cleanly.
 export const adminProtect = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    const user = await User.findById(req.userId).select('isAdmin isSuperAdmin');
+    const user = await User.findById(req.userId).select('isAdmin isSuperAdmin isCreator');
     if (!user || (!user.isAdmin && !user.isSuperAdmin)) {
       return res.status(403).json({ success: false, message: 'Access denied: Admin authorization required' });
     }
     req.isAdmin = Boolean(user.isAdmin || user.isSuperAdmin);
     req.isSuperAdmin = Boolean(user.isSuperAdmin);
+    req.isCreator = Boolean(user.isCreator);
     next();
   } catch (error: any) {
     return sendServerError(res, error, 'adminProtect');
+  }
+};
+
+// Allows Super Admin, Jackpot Admin, OR Content Creator (`isCreator`) to
+// access the Prize/Jackpot Room creation & management desk (strictly scoped
+// to their own rooms for Jackpot Admins and Content Creators).
+export const prizeHostProtect = async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const user = await User.findById(req.userId).select('isAdmin isSuperAdmin isCreator');
+    if (!user || (!user.isAdmin && !user.isSuperAdmin && !user.isCreator)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Admin or Content Creator role required' });
+    }
+    req.isAdmin = Boolean(user.isAdmin || user.isSuperAdmin);
+    req.isSuperAdmin = Boolean(user.isSuperAdmin);
+    req.isCreator = Boolean(user.isCreator);
+    next();
+  } catch (error: any) {
+    return sendServerError(res, error, 'prizeHostProtect');
   }
 };
 

@@ -11,6 +11,7 @@ import { emitAdminTransaction, emitWalletUpdate } from '../utils/adminEvents';
 import { getSafeErrorMessage } from '../middlewares/errorHandler';
 import { isTokenRevokedByPasswordChange } from '../middlewares/authMiddleware';
 import { censorMessage, validateChatMessage, isChatRateLimited, clearChatRateLimit } from '../utils/chatModeration';
+import { deductUserCoinsAtomic } from '../utils/coinHelpers';
 import {
   buildRandomizedQuestions,
   buildTop5Winners,
@@ -19,7 +20,8 @@ import {
   getSessionQuestions,
   notifyJackpotWinnersByEmail,
   rankJackpotPlayers,
-  refundSingleJackpotEntry
+  refundSingleJackpotEntry,
+  settleEscrowedRoomPayouts
 } from '../services/jackpotService';
 
 const JWT_SECRET = env.JWT_SECRET;
@@ -359,19 +361,14 @@ export const setupGameSockets = (io: Server) => {
         }
 
         // Deduct coins if cost is greater than 0. Atomic conditional update
-        // (coins >= coinCost in the filter) so two lobbies created back to
-        // back can't both pass a stale coin check and double-spend.
-        let user = userPreview;
+        // keeps `coins === paidCoins + bonusCoins` strictly consistent.
+        let remainingCoinsAfterHost = userPreview.coins;
         if (coinCost > 0) {
-          const deducted = await User.findOneAndUpdate(
-            { _id: socket.userId, coins: { $gte: coinCost } },
-            { $inc: { coins: -coinCost } },
-            { new: true }
-          );
+          const deducted = await deductUserCoinsAtomic(socket.userId, coinCost, { paidOnly: false });
           if (!deducted) {
             return socket.emit('error', { message: `Insufficient coins. This tier requires ${coinCost} coins.` });
           }
-          user = deducted;
+          remainingCoinsAfterHost = deducted.coins;
           const txn = await WalletTransaction.create({
             user: socket.userId,
             type: 'host_game',
@@ -381,7 +378,11 @@ export const setupGameSockets = (io: Server) => {
             status: 'completed'
           });
           emitAdminTransaction(io, txn);
-          emitWalletUpdate(io, socket.userId, { coins: user.coins });
+          emitWalletUpdate(io, socket.userId, {
+            coins: deducted.coins,
+            paidCoins: deducted.paidCoins,
+            bonusCoins: deducted.bonusCoins
+          });
         }
 
         // Create the session
@@ -400,7 +401,7 @@ export const setupGameSockets = (io: Server) => {
         // In-memory/cache-only convenience field (never written to Mongo —
         // not part of the schema) so chat messages can label the host by
         // name without a DB lookup on every single message sent.
-        sessionObj.hostDisplayName = user.displayName;
+        sessionObj.hostDisplayName = userPreview.displayName;
         // Seed cache — awaited here since it's once per lobby, not once per
         // player action, so blocking briefly is fine.
         await setRoomCache(gamePin, sessionObj);
@@ -416,7 +417,7 @@ export const setupGameSockets = (io: Server) => {
           totalQuestions: quiz.questions.length,
           playerLimit,
           coinsDeducted: coinCost,
-          remainingCoins: user.coins,
+          remainingCoins: remainingCoinsAfterHost,
           chatEnabled: sessionObj.chatEnabled !== false
         });
       } catch (err: any) {
@@ -1170,6 +1171,12 @@ export const setupGameSockets = (io: Server) => {
               id: String(session._id),
               title: session.jackpot.title,
               prizeLabel: session.jackpot.prizeLabel,
+              roomCategory: session.jackpot.roomCategory || 'jackpot',
+              hostHandle: session.jackpot.hostHandle || null,
+              winnerCount: session.jackpot.winnerCount || 1,
+              prizeBreakdown: session.jackpot.prizeBreakdown || [],
+              prizePoolEscrowNaira: session.jackpot.prizePoolEscrowNaira || 0,
+              escrowStatus: session.jackpot.escrowStatus || 'none',
               entryCostCoins: session.jackpot.entryCostCoins,
               playerLimit: session.playerLimit,
               scheduledAt: session.jackpot.scheduledAt || null
@@ -1459,11 +1466,16 @@ const finalizeGameSession = async (io: Server, gamePin: string, session: any, qu
     const ranked = rankJackpotPlayers(session.players || [], questions);
     const winners = await buildTop5Winners(session, questions);
 
+    // Atomically settle locked escrow: credit winners directly to their wallets,
+    // refund any unclaimed positions to host, and credit Creator's 70% entry revenue share.
+    const settlement = await settleEscrowedRoomPayouts(io, session, winners);
+
     await GameSession.findByIdAndUpdate(session._id, {
       $set: {
         state: 'FINISHED',
         finishedAt: session.finishedAt,
-        'jackpot.winners': winners
+        'jackpot.winners': winners,
+        'jackpot.creatorRevenueNaira': settlement.creatorRevenueNaira
       }
     }).catch(err => console.error('DB Jackpot Finalize error:', err));
 
@@ -1485,7 +1497,9 @@ const finalizeGameSession = async (io: Server, gamePin: string, session: any, qu
       avatar: w.avatar,
       score: w.score,
       totalAnswerTimeMs: w.totalAnswerTimeMs,
-      finishedAt: w.finishedAt
+      finishedAt: w.finishedAt,
+      prizeNaira: w.prizeNaira || 0,
+      payoutCredited: Boolean(w.payoutCredited)
     }));
 
     io.to(`room:${gamePin}`).emit('game_over', {
@@ -1495,6 +1509,11 @@ const finalizeGameSession = async (io: Server, gamePin: string, session: any, qu
             id: String(session._id),
             title: session.jackpot.title,
             prizeLabel: session.jackpot.prizeLabel,
+            roomCategory: session.jackpot.roomCategory || 'jackpot',
+            hostHandle: session.jackpot.hostHandle || null,
+            winnerCount: session.jackpot.winnerCount || winners.length || 1,
+            prizeBreakdown: session.jackpot.prizeBreakdown || [],
+            prizePoolEscrowNaira: session.jackpot.prizePoolEscrowNaira || 0,
             entryCostCoins: session.jackpot.entryCostCoins
           }
         : null,
@@ -1502,20 +1521,24 @@ const finalizeGameSession = async (io: Server, gamePin: string, session: any, qu
       leaderboard: publicLeaderboard
     });
 
-    // Send full Top 5 payout contacts (name, email, phone) to the hosting
-    // Jackpot Admin / Super Admin so they can call & pay the winners immediately.
-    const hostDoc = await User.findById(session.host).select('isAdmin isSuperAdmin');
-    if (hostDoc?.isAdmin || hostDoc?.isSuperAdmin) {
+    // Send full winner list & settlement breakdown privately to the hosting Admin or Content Creator
+    const hostDoc = await User.findById(session.host).select('isAdmin isSuperAdmin isCreator');
+    if (hostDoc?.isAdmin || hostDoc?.isSuperAdmin || hostDoc?.isCreator) {
       io.to(`user:${String(session.host)}`).emit('jackpot_admin_winners', {
         sessionId: String(session._id),
         gamePin,
         title: session.jackpot?.title || '',
         prizeLabel: session.jackpot?.prizeLabel || '',
+        roomCategory: session.jackpot?.roomCategory || 'jackpot',
+        totalWinnersPaidNaira: settlement.totalWinnersPaidNaira,
+        unclaimedRefundNaira: settlement.unclaimedRefundNaira,
+        creatorRevenueNaira: settlement.creatorRevenueNaira,
         winners
       });
     }
 
-    // Notify Top 5 winners via ZeptoMail asynchronously (non-blocking)
+    // Notify any non-escrowed legacy winners via ZeptoMail asynchronously (escrowed winners
+    // already received their instant wallet-credit email inside settleEscrowedRoomPayouts)
     notifyJackpotWinnersByEmail(
       session.jackpot?.title || 'Jackpot Room',
       session.jackpot?.prizeLabel || 'Jackpot Prize',

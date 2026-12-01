@@ -6,6 +6,7 @@ import { WalletTransaction } from '../models/WalletTransaction';
 import { getGlobalConfig } from '../models/AppConfig';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { emitAdminTransaction, emitWalletUpdate } from '../utils/adminEvents';
+import { deductUserCoinsAtomic, refundUserCoinsAtomic } from '../utils/coinHelpers';
 import { sendServerError } from '../middlewares/errorHandler';
 
 // Purchase a quiz using Coins
@@ -37,17 +38,10 @@ export const purchaseQuiz = async (req: AuthRequest, res: Response) => {
     const config = await getGlobalConfig();
     const costInCoins = quiz.priceCoins > 0 ? quiz.priceCoins : (config.quizPriceCoins || 5);
 
-    // Atomic conditional deduction — requiring coins >= cost in the update
-    // filter makes the balance-check-and-deduct a single atomic operation,
-    // so two concurrent purchase clicks can't both pass a stale balance
-    // check and double-spend the same coins.
-    const buyer = await User.findOneAndUpdate(
-      { _id: buyerId, coins: { $gte: costInCoins } },
-      { $inc: { coins: -costInCoins } },
-      { new: true }
-    );
+    // Atomic conditional deduction keeping `coins === paidCoins + bonusCoins` in sync
+    const deducted = await deductUserCoinsAtomic(buyerId!, costInCoins, { paidOnly: false });
 
-    if (!buyer) {
+    if (!deducted) {
       const buyerExists = await User.findById(buyerId).select('coins');
       if (!buyerExists) {
         return res.status(404).json({ success: false, message: 'Buyer user account not found' });
@@ -60,7 +54,7 @@ export const purchaseQuiz = async (req: AuthRequest, res: Response) => {
 
     // 3. Create the purchase transaction. `buyer + quiz` has a unique index,
     // so if a concurrent request already recorded this purchase, this
-    // throws — refund the coins we just deducted rather than charging twice.
+    // throws — refund the exact coins we just deducted rather than charging twice.
     let purchase;
     try {
       purchase = await QuizPurchase.create({
@@ -70,8 +64,14 @@ export const purchaseQuiz = async (req: AuthRequest, res: Response) => {
       });
     } catch (err: any) {
       if (err.code === 11000) {
-        const refunded = await User.findByIdAndUpdate(buyerId, { $inc: { coins: costInCoins } }, { new: true });
-        emitWalletUpdate(req.app.get('socketio'), buyerId, { coins: refunded?.coins });
+        const refunded = await refundUserCoinsAtomic(buyerId!, deducted.paidCoinsUsed, deducted.bonusCoinsUsed);
+        if (refunded) {
+          emitWalletUpdate(req.app.get('socketio'), buyerId, {
+            coins: refunded.coins,
+            paidCoins: refunded.paidCoins,
+            bonusCoins: refunded.bonusCoins
+          });
+        }
         return res.status(400).json({ success: false, message: 'You have already purchased this quiz' });
       }
       throw err;
@@ -89,18 +89,21 @@ export const purchaseQuiz = async (req: AuthRequest, res: Response) => {
       status: 'completed'
     });
     emitAdminTransaction(io, buyerTxn);
-    emitWalletUpdate(io, buyerId, { coins: buyer.coins });
+    emitWalletUpdate(io, buyerId, {
+      coins: deducted.coins,
+      paidCoins: deducted.paidCoins,
+      bonusCoins: deducted.bonusCoins
+    });
 
-    // 4. Distribute seller coin earnings — the seller keeps 100% of the
-    // coin price; the platform takes no cut on marketplace quiz sales.
-    // The seller isn't the one making this request (the buyer is), so the
-    // live push below is the only way their balance updates without them
-    // refreshing — there's no response of theirs to piggyback on.
+    // 4. Distribute seller coin earnings — preserve paid/bonus provenance so bonus coins
+    // cannot be laundered through marketplace sales into creator-eligible paidCoins.
     if (quiz.creator) {
       const sellerEarn = costInCoins;
       const seller = await User.findByIdAndUpdate(quiz.creator, {
         $inc: {
           coins: sellerEarn,
+          paidCoins: deducted.paidCoinsUsed,
+          bonusCoins: deducted.bonusCoinsUsed,
           salesCount: 1
         }
       }, { new: true });
@@ -113,14 +116,18 @@ export const purchaseQuiz = async (req: AuthRequest, res: Response) => {
         status: 'completed'
       });
       emitAdminTransaction(io, sellerTxn);
-      emitWalletUpdate(io, String(quiz.creator), { coins: seller?.coins });
+      emitWalletUpdate(io, String(quiz.creator), {
+        coins: seller?.coins,
+        paidCoins: seller?.paidCoins,
+        bonusCoins: seller?.bonusCoins
+      });
     }
 
     return res.status(201).json({
       success: true,
       message: 'Quiz unlocked successfully!',
       purchase,
-      remainingCoins: buyer.coins
+      remainingCoins: deducted.coins
     });
   } catch (error: any) {
     return sendServerError(res, error, 'purchaseQuiz');

@@ -9,6 +9,7 @@ import { AuthRequest } from '../middlewares/authMiddleware';
 import { generateQuizQuestions, isAiGenerationConfigured, QuizDifficulty } from '../services/aiQuizService';
 import { sendServerError } from '../middlewares/errorHandler';
 import { emitWalletUpdate } from '../utils/adminEvents';
+import { deductUserCoinsAtomic, refundUserCoinsAtomic } from '../utils/coinHelpers';
 
 const MAX_TITLE_LENGTH = 120;
 const MAX_DESCRIPTION_LENGTH = 1000;
@@ -349,17 +350,10 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
     const config = await getGlobalConfig();
     const cost = config.aiGenerationCoinCost;
 
-    // Atomic conditional deduction — same pattern used for buyCoins/
-    // purchaseQuiz: requiring coins >= cost in the update filter makes the
-    // balance check and the deduction a single atomic operation, so two
-    // concurrent requests can't both pass a stale check and double-spend.
-    const user = await User.findOneAndUpdate(
-      { _id: userId, coins: { $gte: cost } },
-      { $inc: { coins: -cost } },
-      { new: true }
-    );
+    // Atomic conditional deduction keeping `coins === paidCoins + bonusCoins` in sync
+    const deducted = await deductUserCoinsAtomic(userId!, cost, { paidOnly: false });
 
-    if (!user) {
+    if (!deducted) {
       const existing = await User.findById(userId).select('coins');
       if (!existing) {
         return res.status(404).json({ success: false, message: 'User not found' });
@@ -382,9 +376,15 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
         difficulty: difficulty as QuizDifficulty
       });
     } catch (genError: any) {
-      // Never charge for a failed generation — refund immediately.
-      const refunded = await User.findByIdAndUpdate(userId, { $inc: { coins: cost } }, { new: true });
-      emitWalletUpdate(req.app.get('socketio'), userId, { coins: refunded?.coins });
+      // Never charge for a failed generation — refund exact paid/bonus split immediately.
+      const refunded = await refundUserCoinsAtomic(userId!, deducted.paidCoinsUsed, deducted.bonusCoinsUsed);
+      if (refunded) {
+        emitWalletUpdate(req.app.get('socketio'), userId, {
+          coins: refunded.coins,
+          paidCoins: refunded.paidCoins,
+          bonusCoins: refunded.bonusCoins
+        });
+      }
       console.error('AI quiz generation failed:', genError);
       return res.status(502).json({
         success: false,
@@ -400,7 +400,11 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
       description: `AI-generated quiz: "${trimmedTopic}" (${numQuestions} questions, ${difficulty})`,
       status: 'completed'
     });
-    emitWalletUpdate(req.app.get('socketio'), userId, { coins: user.coins });
+    emitWalletUpdate(req.app.get('socketio'), userId, {
+      coins: deducted.coins,
+      paidCoins: deducted.paidCoins,
+      bonusCoins: deducted.bonusCoins
+    });
 
     return res.status(200).json({
       success: true,
@@ -408,7 +412,7 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
       topic: trimmedTopic,
       description: trimmedDescription,
       questions,
-      remainingCoins: user.coins
+      remainingCoins: deducted.coins
     });
   } catch (error: any) {
     return sendServerError(res, error, 'generateQuizWithAI');
