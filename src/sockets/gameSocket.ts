@@ -705,6 +705,9 @@ export const setupGameSockets = (io: Server) => {
           // Block unpaid / anonymous PIN joins; allow already-paid authenticated
           // players to bind their socket and enter cleanly.
           if (session.isJackpot) {
+            if ((session.jackpot as any)?.roomCategory === 'creator') {
+              return { status: 'join_failed' as const, message: 'This event room is not available on this server.' };
+            }
             if (!socket.userId) {
               return { status: 'join_failed' as const, message: 'Please sign in and join this Jackpot Room from the Jackpot Live card.' };
             }

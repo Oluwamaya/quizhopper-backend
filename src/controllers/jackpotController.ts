@@ -91,12 +91,13 @@ export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
     const filter: any = userId
       ? {
           isJackpot: true,
+          'jackpot.roomCategory': { $ne: 'creator' },
           $or: [
             { state: 'LOBBY' },
             { state: { $in: ['QUESTION_ACTIVE', 'SCOREBOARD'] }, 'players.userId': userId }
           ]
         }
-      : { isJackpot: true, state: 'LOBBY' };
+      : { isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' }, state: 'LOBBY' };
 
     const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
     if (rawSearch) {
@@ -150,7 +151,7 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const session = await GameSession.findOne({ _id: id, isJackpot: true });
+    const session = await GameSession.findOne({ _id: id, isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' } });
     if (!session || !session.jackpot) {
       return res.status(404).json({ success: false, message: 'Jackpot Room not found' });
     }
@@ -685,7 +686,7 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
     const statusParam = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
     const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
 
-    const baseOwnershipFilter: any = { isJackpot: true };
+    const baseOwnershipFilter: any = { isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' } };
     if (!req.isSuperAdmin && req.userId && mongoose.Types.ObjectId.isValid(req.userId)) {
       baseOwnershipFilter.host = new mongoose.Types.ObjectId(req.userId);
     } else if (!req.isSuperAdmin) {
@@ -836,7 +837,7 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
 export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const filter: any = { _id: id, isJackpot: true };
+    const filter: any = { _id: id, isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' } };
     if (!req.isSuperAdmin) {
       filter.host = req.userId;
     }
@@ -900,7 +901,7 @@ export const adminCancelJackpotRoom = async (req: AuthRequest, res: Response) =>
       ? req.body.reason.trim().slice(0, 200)
       : 'Cancelled by admin';
 
-    const cancelFilter: any = { _id: id, isJackpot: true };
+    const cancelFilter: any = { _id: id, isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' } };
     if (!req.isSuperAdmin) {
       cancelFilter.host = req.userId;
     }
