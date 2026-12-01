@@ -14,16 +14,24 @@ const router = Router();
 const GUEST_ID_PATTERN = /^[a-zA-Z0-9_-]{4,64}$/;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
-const ALLOWED_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf']);
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+const ALLOWED_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf', '.doc', '.docx']);
 const MIME_BY_EXTENSION: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
   '.webp': 'image/webp',
-  '.pdf': 'application/pdf'
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 };
-const ALLOWED_MIME_TYPES = new Set(Object.values(MIME_BY_EXTENSION));
+const ALLOWED_MIME_TYPES = new Set([
+  ...Object.values(MIME_BY_EXTENSION),
+  'image/jpg',
+  'image/pjpeg',
+  'application/octet-stream'
+]);
 
 // 1. Get or create the active ticket for this visitor. Identity resolution:
 //  - Logged-in visitor (valid JWT, checked via optionalAuth): the ticket is
@@ -195,27 +203,37 @@ router.post('/upload', uploadLimiter, async (req: AuthRequest, res: Response) =>
 
   const extension = path.extname(fileName).toLowerCase();
   if (!ALLOWED_EXTENSIONS.has(extension)) {
-    return res.status(400).json({ success: false, message: 'Unsupported file type. Allowed: images and PDF.' });
+    return res.status(400).json({
+      success: false,
+      message: 'Unsupported file type. Allowed: PNG, JPG, GIF, WEBP, PDF, DOC, and DOCX.'
+    });
   }
 
   try {
-    const matches = fileData.match(/^data:([A-Za-z0-9-+\/]+);base64,(.+)$/);
+    // Handles standard and complex MIME types (including dots in `.docx` and optional `;charset=...` params)
+    const matches = fileData.match(/^data:([^;,]+)(?:;[^,]*)?;base64,([\s\S]+)$/i);
     let base64Payload: string;
     let mimeType: string | undefined;
 
     if (matches && matches.length === 3) {
-      mimeType = matches[1];
+      mimeType = matches[1].trim().toLowerCase();
       base64Payload = matches[2];
     } else {
       base64Payload = fileData;
     }
 
+    // Strip any whitespace/newlines inserted by mobile browsers or file readers
+    base64Payload = base64Payload.replace(/\s+/g, '');
+
     if (mimeType && !ALLOWED_MIME_TYPES.has(mimeType)) {
-      return res.status(400).json({ success: false, message: 'Unsupported file type. Allowed: images and PDF.' });
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported file format. Please upload an image (PNG, JPG, GIF, WEBP) or document (PDF, DOC, DOCX).'
+      });
     }
 
-    if (!/^[A-Za-z0-9+/]+=*$/.test(base64Payload)) {
-      return res.status(400).json({ success: false, message: 'Invalid file content encoding' });
+    if (!base64Payload || !/^[A-Za-z0-9+/]+=*$/.test(base64Payload)) {
+      return res.status(400).json({ success: false, message: 'Invalid file content encoding. Please re-select the file and try again.' });
     }
 
     const base64Buffer = Buffer.from(base64Payload, 'base64');
@@ -228,20 +246,23 @@ router.post('/upload', uploadLimiter, async (req: AuthRequest, res: Response) =>
       return res.status(413).json({ success: false, message: 'File exceeds the 5MB upload limit' });
     }
 
-    const contentType = (mimeType && ALLOWED_MIME_TYPES.has(mimeType) ? mimeType : MIME_BY_EXTENSION[extension]);
+    const contentType = MIME_BY_EXTENSION[extension] || 'application/octet-stream';
     const baseName = `${Date.now()}_${crypto.randomUUID()}`;
     const sanitizedName = `${baseName}${extension}`;
 
-    // Images go through Cloudinary's `image` pipeline, which appends its
-    // own detected format to the delivery URL regardless of what's in the
-    // public_id, so the extension is omitted there. PDFs use `raw` (stored
-    // as-is, no conversion) — for `raw`, Cloudinary does NOT auto-append an
-    // extension, so the public_id needs one for the delivered file to
-    // actually carry .pdf.
-    const isPdf = extension === '.pdf';
-    const publicId = isPdf ? `support-uploads/${sanitizedName}` : `support-uploads/${baseName}`;
+    // Images use Cloudinary's `image` pipeline (with a `raw` fallback if needed);
+    // documents (.pdf, .doc, .docx) always use `raw` with extension preserved.
+    const isImageFile = IMAGE_EXTENSIONS.has(extension);
+    const publicId = isImageFile ? `support-uploads/${baseName}` : `support-uploads/${sanitizedName}`;
+    const rawFallbackPublicId = `support-uploads/${sanitizedName}`;
 
-    const url = await uploadToStorage(publicId, base64Buffer, contentType, isPdf ? 'raw' : 'image');
+    const url = await uploadToStorage(
+      publicId,
+      base64Buffer,
+      contentType,
+      isImageFile ? 'image' : 'raw',
+      rawFallbackPublicId
+    );
 
     return res.status(200).json({
       success: true,
@@ -249,6 +270,23 @@ router.post('/upload', uploadLimiter, async (req: AuthRequest, res: Response) =>
       fileName: sanitizedName
     });
   } catch (err: any) {
+    console.error('POST /support/upload Cloudinary/storage error:', {
+      message: err?.message,
+      http_code: err?.http_code,
+      name: err?.name
+    });
+    if (err?.http_code === 400) {
+      return res.status(400).json({
+        success: false,
+        message: 'That file could not be processed. Please try a standard PNG, JPG, PDF, or DOCX file under 5MB.'
+      });
+    }
+    if (err?.http_code === 401 || err?.http_code === 403) {
+      return res.status(503).json({
+        success: false,
+        message: 'File storage authentication failed on the server. Please contact support@quizhopper.online.'
+      });
+    }
     return sendServerError(res, err, 'POST /support/upload');
   }
 });

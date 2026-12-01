@@ -9,6 +9,8 @@ import { getGlobalConfig } from '../models/AppConfig';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { sendServerError } from '../middlewares/errorHandler';
 import { emitWalletUpdate } from '../utils/adminEvents';
+import { env } from '../config/env';
+import { sendPlatformAnnouncementEmail } from '../services/emailService';
 
 // Escape regex metacharacters so user search input is always treated as a
 // literal substring — an unescaped pattern could both cause a NoSQL/ReDoS
@@ -434,14 +436,15 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// Broadcast an alert popup to all connected sockets
+// Broadcast an alert popup to all connected sockets AND email active users so offline users are notified too
 export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => {
   try {
-    const { message } = req.body;
+    const { message, sendEmail } = req.body;
     if (!message || typeof message !== 'string' || !message.trim()) {
       return res.status(400).json({ success: false, message: 'Announcement message cannot be empty' });
     }
-    if (message.length > 500) {
+    const trimmedMessage = message.trim();
+    if (trimmedMessage.length > 500) {
       return res.status(400).json({ success: false, message: 'Announcement message must be under 500 characters' });
     }
 
@@ -451,11 +454,56 @@ export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => 
     }
 
     io.emit('system_announcement', {
-      message: message.trim(),
+      message: trimmedMessage,
       date: new Date()
     });
 
-    return res.status(200).json({ success: true, message: 'Broadcast announcement dispatched successfully' });
+    const shouldEmail = sendEmail !== false;
+    let emailRecipientCount = 0;
+
+    if (shouldEmail) {
+      const recipients = await User.find({
+        status: 'active',
+        emailVerified: { $ne: false },
+        email: { $exists: true, $ne: '' }
+      }).select('displayName email');
+
+      emailRecipientCount = recipients.length;
+      const appUrl = env.CLIENT_URL.replace(/\/+$/, '');
+
+      // Dispatch batched emails asynchronously so the admin UI responds immediately
+      void (async () => {
+        try {
+          const BATCH_SIZE = 15;
+          for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+            const batch = recipients.slice(i, i + BATCH_SIZE);
+            await Promise.allSettled(
+              batch.map((u) =>
+                sendPlatformAnnouncementEmail({
+                  to: u.email,
+                  name: u.displayName || 'Player',
+                  message: trimmedMessage,
+                  appUrl
+                })
+              )
+            );
+            if (i + BATCH_SIZE < recipients.length) {
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+          }
+        } catch (emailErr) {
+          console.error('[BroadcastEmail] Background announcement email dispatch failed:', emailErr);
+        }
+      })();
+    }
+
+    return res.status(200).json({
+      success: true,
+      emailRecipientCount,
+      message: shouldEmail
+        ? `Broadcast dispatched live and queued for email delivery to ${emailRecipientCount} active user(s).`
+        : 'Broadcast announcement dispatched to live sockets.'
+    });
   } catch (error: any) {
     return sendServerError(res, error, 'broadcastAnnouncement');
   }

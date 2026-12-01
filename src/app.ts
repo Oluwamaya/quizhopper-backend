@@ -112,7 +112,7 @@ app.use(
 // parsed JSON can reorder/reformat it and break signature verification.
 app.use(
   express.json({
-    limit: '9mb',
+    limit: '12mb',
     verify: (req: any, _res, buf) => {
       req.rawBody = buf;
     }
