@@ -23,12 +23,12 @@ import './config/passport';
 // Import routes
 import authRoutes from './routes/authRoutes';
 import quizRoutes from './routes/quizRoutes';
-import purchaseRoutes from './routes/purchaseRoutes';
 import gameRoutes from './routes/gameRoutes';
 import adminRoutes from './routes/adminRoutes';
 import supportRoutes from './routes/supportRoutes';
 import paystackRoutes from './routes/paystackRoutes';
 import jackpotRoutes from './routes/jackpotRoutes';
+import { getPublicPlatformConfig } from './controllers/adminController';
 
 // Import socket setup
 import { setupGameSockets } from './sockets/gameSocket';
@@ -162,9 +162,9 @@ app.use(blockAiScrapersAndCloners);
 app.use('/api', generalApiLimiter);
 
 // Mount API routes
+app.get('/api/config/public', getPublicPlatformConfig);
 app.use('/api/auth', authRoutes);
 app.use('/api/quizzes', quizRoutes);
-app.use('/api/purchases', purchaseRoutes);
 app.use('/api/games', gameRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/support', supportRoutes);

@@ -434,6 +434,8 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     const {
       title,
       prizeLabel,
+      winnerCount,
+      prizeBreakdown,
       playerLimit,
       entryCostCoins,
       defaultTimeLimit,
@@ -445,7 +447,40 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     if (!title || typeof title !== 'string' || !title.trim() || title.trim().length > MAX_TITLE_LENGTH) {
       return res.status(400).json({ success: false, message: `Title is required and must be under ${MAX_TITLE_LENGTH} characters` });
     }
-    if (!prizeLabel || typeof prizeLabel !== 'string' || !prizeLabel.trim() || prizeLabel.trim().length > MAX_PRIZE_LABEL_LENGTH) {
+
+    // Optional selectable winner count (1..5, default 5) + optional per-rank Naira breakdown
+    // (purely informational for players & flyers on main; prizes are paid outside the app by admin).
+    const parsedWinnerCount = winnerCount !== undefined ? Number(winnerCount) : 5;
+    if (!Number.isInteger(parsedWinnerCount) || parsedWinnerCount < 1 || parsedWinnerCount > 5) {
+      return res.status(400).json({ success: false, message: 'Number of winners must be between 1 and 5' });
+    }
+
+    const cleanBreakdown: Array<{ rank: number; amountNaira: number }> = [];
+    if (Array.isArray(prizeBreakdown) && prizeBreakdown.length > 0) {
+      const slice = prizeBreakdown.slice(0, parsedWinnerCount);
+      for (let i = 0; i < slice.length; i++) {
+        const amt = Math.round(Number(slice[i]?.amountNaira || 0));
+        if (Number.isFinite(amt) && amt > 0 && amt <= 25_000_000) {
+          cleanBreakdown.push({ rank: i + 1, amountNaira: amt });
+        }
+      }
+    }
+
+    const breakdownTotalNaira = cleanBreakdown.reduce((sum, b) => sum + b.amountNaira, 0);
+    const rawPrizeLabel = typeof prizeLabel === 'string' ? prizeLabel.trim().slice(0, MAX_PRIZE_LABEL_LENGTH) : '';
+    const strippedNumeric = rawPrizeLabel.replace(/[₦$,\s]/g, '');
+    const isMismatchedNumericLabel =
+      breakdownTotalNaira > 0 &&
+      Boolean(strippedNumeric) &&
+      /^\d+(\.\d+)?$/.test(strippedNumeric) &&
+      Math.round(Number(strippedNumeric)) !== breakdownTotalNaira;
+
+    const resolvedPrizeLabel =
+      (!rawPrizeLabel || isMismatchedNumericLabel) && breakdownTotalNaira > 0
+        ? `₦${breakdownTotalNaira.toLocaleString('en-NG')} Cash Prize`
+        : rawPrizeLabel;
+
+    if (!resolvedPrizeLabel) {
       return res.status(400).json({ success: false, message: `Jackpot prize label/amount is required and must be under ${MAX_PRIZE_LABEL_LENGTH} characters` });
     }
 
@@ -498,12 +533,9 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     // GameSession.quiz population and host history work seamlessly.
     const quiz = await Quiz.create({
       title: title.trim(),
-      description: `Jackpot Room — Prize: ${prizeLabel.trim()}`,
+      description: `Jackpot Room — Prize: ${resolvedPrizeLabel}`,
       creator: adminId,
       questions: cleanQuestions,
-      price: 0,
-      priceCoins: 0,
-      isPublishedToMarketplace: false,
       isDefault: false,
       isJackpot: true
     });
@@ -524,7 +556,9 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       isJackpot: true,
       jackpot: {
         title: title.trim(),
-        prizeLabel: prizeLabel.trim(),
+        prizeLabel: resolvedPrizeLabel,
+        winnerCount: parsedWinnerCount,
+        ...(cleanBreakdown.length > 0 ? { prizeBreakdown: cleanBreakdown } : {}),
         entryCostCoins: parsedEntryCost,
         paidSeatsCount: 0,
         defaultTimeLimit: parsedTimer,
@@ -622,6 +656,8 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         gamePin,
         title: session.jackpot!.title,
         prizeLabel: session.jackpot!.prizeLabel,
+        winnerCount: session.jackpot!.winnerCount || 5,
+        prizeBreakdown: session.jackpot!.prizeBreakdown || [],
         entryCostCoins: session.jackpot!.entryCostCoins,
         playerLimit: session.playerLimit,
         totalQuestions: randomizedQuestions.length,
@@ -752,6 +788,8 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
         gamePin: s.gamePin,
         title: s.jackpot?.title || 'Jackpot Room',
         prizeLabel: s.jackpot?.prizeLabel || '',
+        winnerCount: s.jackpot?.winnerCount || 5,
+        prizeBreakdown: s.jackpot?.prizeBreakdown || [],
         entryCostCoins: s.jackpot?.entryCostCoins ?? 3,
         playerLimit: s.playerLimit,
         playersJoined: s.players.length,
@@ -819,6 +857,8 @@ export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response)
         gamePin: session.gamePin,
         title: session.jackpot.title,
         prizeLabel: session.jackpot.prizeLabel,
+        winnerCount: session.jackpot.winnerCount || 5,
+        prizeBreakdown: session.jackpot.prizeBreakdown || [],
         entryCostCoins: session.jackpot.entryCostCoins,
         playerLimit: session.playerLimit,
         playersJoined: session.players.length,

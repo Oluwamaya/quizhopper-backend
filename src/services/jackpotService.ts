@@ -115,10 +115,11 @@ export const rankJackpotPlayers = (players: any[], questions: IQuestion[]): Rank
   return enriched;
 };
 
-// Computes the Top 5 winners enriched with authoritative User contact details
-// (displayName, email, phone) for manual admin payout.
+// Computes the Top N winners (1..5, default 5) enriched with authoritative User
+// contact details (displayName, email, phone) & per-rank prizeNaira for manual admin payout.
 export const buildTop5Winners = async (session: any, questions: IQuestion[]): Promise<IJackpotWinner[]> => {
-  const ranked = rankJackpotPlayers(session.players || [], questions).slice(0, 5);
+  const maxWinners = Math.min(5, Math.max(1, Number(session.jackpot?.winnerCount) || 5));
+  const ranked = rankJackpotPlayers(session.players || [], questions).slice(0, maxWinners);
   const userIds = ranked
     .map((entry) => entry.player.userId)
     .filter((id) => Boolean(id));
@@ -128,11 +129,20 @@ export const buildTop5Winners = async (session: any, questions: IQuestion[]): Pr
     : [];
   const userMap = new Map<string, any>(users.map((u) => [String(u._id), u]));
 
+  const breakdownMap = new Map<number, number>();
+  for (const tier of session.jackpot?.prizeBreakdown || []) {
+    if (tier && Number(tier.rank) >= 1 && Number(tier.amountNaira) > 0) {
+      breakdownMap.set(Number(tier.rank), Math.round(Number(tier.amountNaira)));
+    }
+  }
+
   return ranked.map((entry, idx) => {
     const uid = entry.player.userId ? String(entry.player.userId) : undefined;
     const userDoc = uid ? userMap.get(uid) : null;
+    const rank = idx + 1;
+    const prizeNaira = breakdownMap.get(rank);
     return {
-      rank: idx + 1,
+      rank,
       userId: entry.player.userId,
       displayName: userDoc?.displayName || entry.player.nickname,
       nickname: entry.player.nickname,
@@ -141,7 +151,8 @@ export const buildTop5Winners = async (session: any, questions: IQuestion[]): Pr
       avatar: entry.player.avatar,
       score: entry.score,
       totalAnswerTimeMs: entry.totalAnswerTimeMs,
-      finishedAt: entry.finishedAt
+      finishedAt: entry.finishedAt,
+      ...(prizeNaira !== undefined ? { prizeNaira } : {})
     };
   });
 };
@@ -161,6 +172,8 @@ export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) =
     gamePin: matchedPlayer ? session.gamePin : undefined,
     title: session.jackpot?.title || 'Jackpot Room',
     prizeLabel: session.jackpot?.prizeLabel || '',
+    winnerCount: session.jackpot?.winnerCount || 5,
+    prizeBreakdown: Array.isArray(session.jackpot?.prizeBreakdown) ? session.jackpot.prizeBreakdown : [],
     entryCostCoins: session.jackpot?.entryCostCoins ?? 3,
     playerLimit: limit,
     playersJoined: paidCount,

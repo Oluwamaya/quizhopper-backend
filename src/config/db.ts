@@ -33,7 +33,7 @@ export const connectDB = async (): Promise<void> => {
           { description: /^Jackpot Room — Prize:/ }
         ]
       },
-      { $set: { isJackpot: true, isPublishedToMarketplace: false } }
+      { $set: { isJackpot: true } }
     );
   } catch (error) {
     console.error('MongoDB connection error:', error);

@@ -23,6 +23,11 @@ export interface IPlayer {
   mutedInChat?: boolean;
 }
 
+export interface IJackpotPrizeTier {
+  rank: number;
+  amountNaira: number;
+}
+
 export interface IJackpotWinner {
   rank: number;
   userId?: Schema.Types.ObjectId | string;
@@ -34,11 +39,14 @@ export interface IJackpotWinner {
   score: number;
   totalAnswerTimeMs: number;
   finishedAt: Date;
+  prizeNaira?: number;
 }
 
 export interface IJackpotMeta {
   title: string;
   prizeLabel: string;
+  winnerCount?: number;
+  prizeBreakdown?: IJackpotPrizeTier[];
   entryCostCoins: number;
   paidSeatsCount: number;
   defaultTimeLimit: number;
@@ -90,6 +98,11 @@ const PlayerSchema = new Schema<IPlayer>({
   mutedInChat: { type: Boolean, default: false }
 });
 
+const JackpotPrizeTierSchema = new Schema<IJackpotPrizeTier>({
+  rank: { type: Number, required: true, min: 1, max: 5 },
+  amountNaira: { type: Number, required: true, min: 0 }
+}, { _id: false });
+
 const JackpotWinnerSchema = new Schema<IJackpotWinner>({
   rank: { type: Number, required: true },
   userId: { type: Schema.Types.ObjectId, ref: 'User' },
@@ -100,12 +113,15 @@ const JackpotWinnerSchema = new Schema<IJackpotWinner>({
   avatar: { type: String, required: true },
   score: { type: Number, required: true },
   totalAnswerTimeMs: { type: Number, required: true },
-  finishedAt: { type: Date, required: true }
+  finishedAt: { type: Date, required: true },
+  prizeNaira: { type: Number }
 }, { _id: false });
 
 const JackpotMetaSchema = new Schema<IJackpotMeta>({
   title: { type: String, required: true, maxlength: 120 },
   prizeLabel: { type: String, required: true, maxlength: 120 },
+  winnerCount: { type: Number, default: 5, min: 1, max: 5 },
+  prizeBreakdown: [JackpotPrizeTierSchema],
   entryCostCoins: { type: Number, required: true, default: 3, min: 0 },
   paidSeatsCount: { type: Number, default: 0, min: 0 },
   defaultTimeLimit: { type: Number, default: 15, min: 5, max: 120 },

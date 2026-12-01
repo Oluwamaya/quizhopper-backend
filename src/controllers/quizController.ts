@@ -1,6 +1,5 @@
 import { Response } from 'express';
 import { Quiz } from '../models/Quiz';
-import { QuizPurchase } from '../models/QuizPurchase';
 import { GameSession } from '../models/GameSession';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
@@ -47,7 +46,7 @@ const validateQuestions = (questions: any): string | null => {
 // Create a custom quiz
 export const createQuiz = async (req: AuthRequest, res: Response) => {
   try {
-    const { title, description, questions, priceCoins, isPublishedToMarketplace } = req.body;
+    const { title, description, questions } = req.body;
 
     if (!title || typeof title !== 'string' || !title.trim() || title.length > MAX_TITLE_LENGTH) {
       return res.status(400).json({ success: false, message: `Title is required and must be under ${MAX_TITLE_LENGTH} characters` });
@@ -62,17 +61,11 @@ export const createQuiz = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ success: false, message: questionsError });
     }
 
-    if (priceCoins !== undefined && (typeof priceCoins !== 'number' || !Number.isFinite(priceCoins) || priceCoins < 0 || priceCoins > 10)) {
-      return res.status(400).json({ success: false, message: 'Price must be a number between 0 and 10 coins' });
-    }
-
     const quiz = await Quiz.create({
       title,
       description,
       creator: req.userId,
       questions,
-      priceCoins: priceCoins || 0,
-      isPublishedToMarketplace: !!isPublishedToMarketplace,
       isDefault: false
     });
 
@@ -86,7 +79,7 @@ export const createQuiz = async (req: AuthRequest, res: Response) => {
 export const editQuiz = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const { title, description, questions, priceCoins, isPublishedToMarketplace } = req.body;
+    const { title, description, questions } = req.body;
     const userId = req.userId;
 
     const quiz = await Quiz.findById(id);
@@ -120,13 +113,6 @@ export const editQuiz = async (req: AuthRequest, res: Response) => {
       }
       quiz.description = description;
     }
-    if (priceCoins !== undefined) {
-      if (typeof priceCoins !== 'number' || !Number.isFinite(priceCoins) || priceCoins < 0 || priceCoins > 10) {
-        return res.status(400).json({ success: false, message: 'Price must be a number between 0 and 10 coins' });
-      }
-      quiz.priceCoins = priceCoins;
-    }
-    if (isPublishedToMarketplace !== undefined) quiz.isPublishedToMarketplace = !!isPublishedToMarketplace;
 
     if (questions !== undefined) {
       const questionsError = validateQuestions(questions);
@@ -167,15 +153,6 @@ export const deleteQuiz = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ success: false, message: 'Jackpot quizzes are managed inside Jackpot Rooms and cannot be deleted here.' });
     }
 
-    // Guard: Check if the quiz has already been purchased by other users
-    const hasBeenPurchased = await QuizPurchase.exists({ quiz: id });
-    if (hasBeenPurchased) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'This quiz has been purchased by other users and cannot be deleted. You can only edit it to correct questions or add new ones.' 
-      });
-    }
-
     await Quiz.findByIdAndDelete(id);
     return res.status(200).json({ success: true, message: 'Quiz deleted successfully' });
   } catch (error: any) {
@@ -213,10 +190,9 @@ export const getUserLibrary = async (req: AuthRequest, res: Response) => {
       notJackpotFilter._id = { $nin: allJackpotQuizIds };
     }
 
-    const [myCreatedQuizzes, defaultQuizzes, purchases] = await Promise.all([
+    const [myCreatedQuizzes, defaultQuizzes] = await Promise.all([
       Quiz.find({ creator: userId, ...notJackpotFilter }).sort({ createdAt: -1 }),
-      Quiz.find({ isDefault: true, ...notJackpotFilter }),
-      QuizPurchase.find({ buyer: userId }).populate('quiz')
+      Quiz.find({ isDefault: true, ...notJackpotFilter })
     ]);
 
     // Only Jackpot quizzes whose event was actually PLAYED & FINISHED (never LOBBY,
@@ -238,12 +214,7 @@ export const getUserLibrary = async (req: AuthRequest, res: Response) => {
         })
       : [];
 
-    const allJackpotIdSet = new Set(allJackpotQuizIds.map((id: any) => String(id)));
-    const purchasedQuizzes = purchases
-      .map((p: any) => p.quiz)
-      .filter((q) => q !== null && !q.isJackpot && !allJackpotIdSet.has(String(q._id)));
-
-    const library = [...myCreatedQuizzes, ...completedJackpotQuizzes, ...defaultQuizzes, ...purchasedQuizzes];
+    const library = [...myCreatedQuizzes, ...completedJackpotQuizzes, ...defaultQuizzes];
     
     // De-duplicate by ID
     const uniqueLibrary = Array.from(new Map(library.map((q: any) => [q._id.toString(), q])).values());
@@ -251,28 +222,6 @@ export const getUserLibrary = async (req: AuthRequest, res: Response) => {
     return res.status(200).json({ success: true, count: uniqueLibrary.length, library: uniqueLibrary });
   } catch (error: any) {
     return sendServerError(res, error, 'getUserLibrary');
-  }
-};
-
-// Get marketplace listings (published, not created by the requester, and not already purchased by them)
-export const getMarketplaceQuizzes = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-
-    const marketplace = await Quiz.find({
-      isPublishedToMarketplace: true,
-      isJackpot: { $ne: true },
-      creator: { $ne: userId }
-    }).populate('creator', 'displayName');
-
-    const purchased = await QuizPurchase.find({ buyer: userId });
-    const purchasedIds = new Set(purchased.map(p => p.quiz.toString()));
-
-    const availableMarketplace = marketplace.filter(quiz => !purchasedIds.has(quiz._id.toString()));
-
-    return res.status(200).json({ success: true, count: availableMarketplace.length, quizzes: availableMarketplace });
-  } catch (error: any) {
-    return sendServerError(res, error, 'getMarketplaceQuizzes');
   }
 };
 
@@ -287,16 +236,11 @@ export const getQuizById = async (req: AuthRequest, res: Response) => {
     const userId = req.userId;
     const isCreator = quiz.creator && (quiz.creator as any)._id?.toString() === userId;
 
-    // Only the creator, default/system quizzes, or a confirmed purchaser get
-    // the answer key. Everyone else (browsing the marketplace, deciding
-    // whether to buy) gets questions/options without `correctOption`.
+    // Only the creator, default/system quizzes, or admins get the answer key.
     let canSeeAnswers = !!quiz.isDefault || !!isCreator;
     if (!canSeeAnswers) {
-      const [purchase, user] = await Promise.all([
-        QuizPurchase.findOne({ buyer: userId, quiz: quiz._id }),
-        User.findById(userId)
-      ]);
-      canSeeAnswers = !!purchase || !!user?.isAdmin;
+      const user = await User.findById(userId);
+      canSeeAnswers = !!user?.isAdmin || !!user?.isSuperAdmin;
     }
 
     if (canSeeAnswers) {
