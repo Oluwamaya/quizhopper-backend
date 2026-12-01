@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { Quiz } from '../models/Quiz';
 import { QuizPurchase } from '../models/QuizPurchase';
+import { GameSession } from '../models/GameSession';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { getGlobalConfig } from '../models/AppConfig';
@@ -98,9 +99,12 @@ export const editQuiz = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ success: false, message: 'Access Denied: You are not the creator of this quiz' });
     }
 
-    // If quiz is default, block editing
+    // If quiz is default or a Jackpot backing quiz, block normal editing
     if (quiz.isDefault) {
       return res.status(400).json({ success: false, message: 'Cannot edit system default quizzes' });
+    }
+    if (quiz.isJackpot) {
+      return res.status(400).json({ success: false, message: 'Jackpot quizzes are managed in Jackpot Rooms and cannot be edited here.' });
     }
 
     // Apply updates
@@ -155,9 +159,12 @@ export const deleteQuiz = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ success: false, message: 'Access Denied: You are not the creator of this quiz' });
     }
 
-    // Guard: System default quizzes cannot be deleted
+    // Guard: System default and Jackpot backing quizzes cannot be deleted from normal library
     if (quiz.isDefault) {
       return res.status(400).json({ success: false, message: 'Cannot delete system default quizzes' });
+    }
+    if (quiz.isJackpot) {
+      return res.status(400).json({ success: false, message: 'Jackpot quizzes are managed inside Jackpot Rooms and cannot be deleted here.' });
     }
 
     // Guard: Check if the quiz has already been purchased by other users
@@ -176,21 +183,70 @@ export const deleteQuiz = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// Get all quizzes available to the current user (Own creations + Purchased + Defaults)
+// Get all quizzes available to the current user (Own creations + Completed Jackpot decks + Purchased + Defaults)
 export const getUserLibrary = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
 
-    const myCreatedQuizzes = await Quiz.find({ creator: userId });
-    const defaultQuizzes = await Quiz.find({ isDefault: true });
+    // Fetch all Jackpot-linked quiz IDs up front so unplayed, active, or cancelled/refunded
+    // Jackpot quizzes can NEVER leak into normal My Quiz Library — even for legacy docs.
+    const [allJackpotQuizIds, finishedJackpotQuizIds, unplayableJackpotQuizIds] = await Promise.all([
+      GameSession.distinct('quiz', { isJackpot: true }),
+      GameSession.distinct('quiz', {
+        host: userId,
+        isJackpot: true,
+        state: 'FINISHED',
+        'jackpot.refundProcessedAt': { $exists: false }
+      }),
+      GameSession.distinct('quiz', {
+        host: userId,
+        isJackpot: true,
+        state: { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD', 'CANCELLED'] }
+      })
+    ]);
 
-    const purchases = await QuizPurchase.find({ buyer: userId }).populate('quiz');
-    const purchasedQuizzes = purchases.map((p: any) => p.quiz).filter((q) => q !== null);
+    const notJackpotFilter: any = {
+      isJackpot: { $ne: true },
+      description: { $not: /^Jackpot Room\s*[—-]\s*Prize:/i }
+    };
+    if (allJackpotQuizIds.length > 0) {
+      notJackpotFilter._id = { $nin: allJackpotQuizIds };
+    }
 
-    const library = [...myCreatedQuizzes, ...defaultQuizzes, ...purchasedQuizzes];
+    const [myCreatedQuizzes, defaultQuizzes, purchases] = await Promise.all([
+      Quiz.find({ creator: userId, ...notJackpotFilter }).sort({ createdAt: -1 }),
+      Quiz.find({ isDefault: true, ...notJackpotFilter }),
+      QuizPurchase.find({ buyer: userId }).populate('quiz')
+    ]);
+
+    // Only Jackpot quizzes whose event was actually PLAYED & FINISHED (never LOBBY,
+    // active, or CANCELLED/refunded) are returned to the hosting admin's normal
+    // library so they can reuse the questions without showing the old Jackpot prize.
+    const blockedIdSet = new Set(unplayableJackpotQuizIds.map((id: any) => String(id)));
+    const reusableIds = finishedJackpotQuizIds.filter((id: any) => !blockedIdSet.has(String(id)));
+
+    const completedJackpotQuizzes = reusableIds.length > 0
+      ? (await Quiz.find({ _id: { $in: reusableIds }, creator: userId }).sort({ createdAt: -1 })).map((q) => {
+          const obj: any = q.toObject();
+          const rawDesc = typeof obj.description === 'string' ? obj.description : '';
+          obj.description = /^Jackpot Room\s*[—-]\s*Prize:/i.test(rawDesc)
+            ? 'Reusable trivia deck from a completed event'
+            : rawDesc;
+          obj.isJackpot = true;
+          obj.fromCompletedJackpot = true;
+          return obj;
+        })
+      : [];
+
+    const allJackpotIdSet = new Set(allJackpotQuizIds.map((id: any) => String(id)));
+    const purchasedQuizzes = purchases
+      .map((p: any) => p.quiz)
+      .filter((q) => q !== null && !q.isJackpot && !allJackpotIdSet.has(String(q._id)));
+
+    const library = [...myCreatedQuizzes, ...completedJackpotQuizzes, ...defaultQuizzes, ...purchasedQuizzes];
     
     // De-duplicate by ID
-    const uniqueLibrary = Array.from(new Map(library.map(q => [q._id.toString(), q])).values());
+    const uniqueLibrary = Array.from(new Map(library.map((q: any) => [q._id.toString(), q])).values());
 
     return res.status(200).json({ success: true, count: uniqueLibrary.length, library: uniqueLibrary });
   } catch (error: any) {
@@ -205,6 +261,7 @@ export const getMarketplaceQuizzes = async (req: AuthRequest, res: Response) => 
 
     const marketplace = await Quiz.find({
       isPublishedToMarketplace: true,
+      isJackpot: { $ne: true },
       creator: { $ne: userId }
     }).populate('creator', 'displayName');
 

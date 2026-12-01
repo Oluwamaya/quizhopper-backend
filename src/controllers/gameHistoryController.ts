@@ -30,7 +30,9 @@ export const getGameHistory = async (req: AuthRequest, res: Response) => {
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string, 10) || 10));
 
-    const filter = { host: hostId, state: 'FINISHED' as const };
+    // Only normal (non-Jackpot) hosted quizzes appear in Host Game History;
+    // Jackpot Rooms have their own dedicated history & Top 5 winners view.
+    const filter = { host: hostId, state: 'FINISHED' as const, isJackpot: { $ne: true } };
     const totalCount = await GameSession.countDocuments(filter);
 
     const sessions = await GameSession.find(filter)
@@ -92,6 +94,10 @@ export const deleteGameHistory = async (req: AuthRequest, res: Response) => {
 
     if (session.host.toString() !== hostId) {
       return res.status(403).json({ success: false, message: 'Access Denied: You are not the host of this session' });
+    }
+
+    if (session.isJackpot) {
+      return res.status(400).json({ success: false, message: 'Jackpot Room records are managed in Jackpot Rooms and cannot be deleted from normal game history.' });
     }
 
     if (session.state !== 'FINISHED') {

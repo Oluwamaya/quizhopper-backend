@@ -246,8 +246,12 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    // Quizzes created by this user
-    const quizzesCreated = await Quiz.find({ creator: id, isDefault: false }).sort({ createdAt: -1 });
+    // Normal custom quizzes created by this user (exclude Jackpot backing quizzes)
+    const quizzesCreated = await Quiz.find({
+      creator: id,
+      isDefault: false,
+      isJackpot: { $ne: true }
+    }).sort({ createdAt: -1 });
 
     // Quizzes purchased by this user
     const purchases = await QuizPurchase.find({ buyer: id })

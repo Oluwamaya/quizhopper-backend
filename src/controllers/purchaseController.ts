@@ -19,7 +19,7 @@ export const purchaseQuiz = async (req: AuthRequest, res: Response) => {
     }
 
     const quiz = await Quiz.findById(quizId);
-    if (!quiz) {
+    if (!quiz || quiz.isJackpot) {
       return res.status(404).json({ success: false, message: 'Quiz not found' });
     }
 
@@ -140,8 +140,8 @@ export const getSellerDashboard = async (req: AuthRequest, res: Response) => {
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string, 10) || 10));
 
-    // Find all quizzes authored by this user
-    const sellerQuizzes = await Quiz.find({ creator: userId });
+    // Find all normal quizzes authored by this user (excluding Jackpot backing quizzes)
+    const sellerQuizzes = await Quiz.find({ creator: userId, isJackpot: { $ne: true } });
     const quizIds = sellerQuizzes.map(q => q._id);
 
     const totalCount = await QuizPurchase.countDocuments({ quiz: { $in: quizIds } });

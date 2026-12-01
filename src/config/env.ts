@@ -75,7 +75,7 @@ export const env = {
 
   VAPID_PUBLIC_KEY: process.env.VAPID_PUBLIC_KEY || '',
   VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY || '',
-  VAPID_EMAIL: process.env.VAPID_EMAIL || 'mailto:admin@quizhopper.com',
+  VAPID_EMAIL: process.env.VAPID_EMAIL || 'mailto:support@quizhopper.online',
 
   REDIS_HOST: process.env.REDIS_HOST || '127.0.0.1',
   REDIS_PORT: Number(process.env.REDIS_PORT) || 6379,
@@ -104,6 +104,8 @@ export const env = {
   ZEPTO_MAIL_API_URL: process.env.ZEPTO_MAIL_API_URL || 'https://api.zeptomail.com/v1.1/email',
   ZEPTO_MAIL_FROM_EMAIL: process.env.ZEPTO_MAIL_FROM_EMAIL || 'noreply@quizhopper.online',
   ZEPTO_MAIL_FROM_NAME: process.env.ZEPTO_MAIL_FROM_NAME || 'Quiz Hopper',
+  ZEPTO_MAIL_SUPPORT_EMAIL: process.env.ZEPTO_MAIL_SUPPORT_EMAIL || 'support@quizhopper.online',
+  ZEPTO_MAIL_SUPPORT_NAME: process.env.ZEPTO_MAIL_SUPPORT_NAME || 'Quiz Hopper Support',
 
   // Anti-multi-account registration guard: max accounts permitted per client IP.
   MAX_ACCOUNTS_PER_IP: Math.max(1, Number(process.env.MAX_ACCOUNTS_PER_IP) || (isProduction ? 2 : 10))

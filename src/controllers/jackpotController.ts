@@ -77,6 +77,8 @@ const generateUniqueGamePin = async (): Promise<string> => {
   return gamePin;
 };
 
+const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 // 1. PUBLIC (optionalAuth): Get currently live Jackpot rooms for the "Jackpot Live" card
 export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
   try {
@@ -95,10 +97,23 @@ export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
         }
       : { isJackpot: true, state: 'LOBBY' };
 
-    const sessions = await GameSession.find(filter).sort({ createdAt: -1 }).limit(10);
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    if (rawSearch) {
+      const safe = escapeRegex(rawSearch);
+      filter.$and = [
+        {
+          $or: [
+            { 'jackpot.title': { $regex: safe, $options: 'i' } },
+            { 'jackpot.prizeLabel': { $regex: safe, $options: 'i' } }
+          ]
+        }
+      ];
+    }
+
+    const sessions = await GameSession.find(filter).sort({ createdAt: -1 }).limit(50);
     const rooms = sessions.map((s) => serializeLiveJackpotRoom(s, userId));
 
-    return res.status(200).json({ success: true, rooms });
+    return res.status(200).json({ success: true, rooms, totalCount: rooms.length });
   } catch (error: any) {
     return sendServerError(res, error, 'getLiveJackpotRooms');
   }
@@ -488,7 +503,8 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       price: 0,
       priceCoins: 0,
       isPublishedToMarketplace: false,
-      isDefault: false
+      isDefault: false,
+      isJackpot: true
     });
 
     const gamePin = await generateUniqueGamePin();
@@ -620,17 +636,81 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
 };
 
 // 5. ADMIN: List Jackpot rooms (Super Admin sees all; Jackpot Admin sees only their own)
+// Supports pagination (page, limit), search (title, prize, PIN, host), and status filter (all, live, finished, cancelled).
 export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => {
   try {
-    const queryFilter: any = { isJackpot: true };
+    const hasPaginationParams = req.query.page !== undefined || req.query.limit !== undefined;
+    const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(
+      50,
+      Math.max(1, parseInt(String(req.query.limit || (hasPaginationParams ? '6' : '50')), 10) || 6)
+    );
+    const statusParam = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+
+    const baseOwnershipFilter: any = { isJackpot: true };
     if (!req.isSuperAdmin) {
-      queryFilter.host = req.userId;
+      baseOwnershipFilter.host = req.userId;
     }
 
-    const sessions = await GameSession.find(queryFilter)
-      .populate('host', 'displayName email isSuperAdmin')
-      .sort({ createdAt: -1 })
-      .limit(50);
+    const queryFilter: any = { ...baseOwnershipFilter };
+
+    if (statusParam === 'live') {
+      queryFilter.state = { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD'] };
+    } else if (statusParam === 'finished') {
+      queryFilter.state = 'FINISHED';
+    } else if (statusParam === 'cancelled') {
+      queryFilter.state = 'CANCELLED';
+    }
+
+    if (rawSearch) {
+      const safe = escapeRegex(rawSearch);
+      const searchOr: any[] = [
+        { 'jackpot.title': { $regex: safe, $options: 'i' } },
+        { 'jackpot.prizeLabel': { $regex: safe, $options: 'i' } },
+        { gamePin: { $regex: safe, $options: 'i' } }
+      ];
+
+      if (req.isSuperAdmin) {
+        const matchedHosts = await User.find({
+          $or: [
+            { displayName: { $regex: safe, $options: 'i' } },
+            { email: { $regex: safe, $options: 'i' } }
+          ]
+        }).select('_id');
+        if (matchedHosts.length > 0) {
+          searchOr.push({ host: { $in: matchedHosts.map((h) => h._id) } });
+        }
+      }
+
+      queryFilter.$or = searchOr;
+    }
+
+    const [totalCount, statusBuckets, sessions] = await Promise.all([
+      GameSession.countDocuments(queryFilter),
+      GameSession.aggregate([
+        { $match: baseOwnershipFilter },
+        { $group: { _id: '$state', count: { $sum: 1 } } }
+      ]),
+      GameSession.find(queryFilter)
+        .populate('host', 'displayName email isSuperAdmin')
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+    ]);
+
+    const counts = { all: 0, live: 0, finished: 0, cancelled: 0 };
+    for (const bucket of statusBuckets) {
+      const c = bucket.count || 0;
+      counts.all += c;
+      if (bucket._id === 'LOBBY' || bucket._id === 'QUESTION_ACTIVE' || bucket._id === 'SCOREBOARD') {
+        counts.live += c;
+      } else if (bucket._id === 'FINISHED') {
+        counts.finished += c;
+      } else if (bucket._id === 'CANCELLED') {
+        counts.cancelled += c;
+      }
+    }
 
     const sessionIds = sessions.map((s) => s._id);
     const entryStats = sessionIds.length > 0
@@ -693,7 +773,18 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
       };
     });
 
-    return res.status(200).json({ success: true, rooms });
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    return res.status(200).json({
+      success: true,
+      rooms,
+      pagination: {
+        page,
+        limit,
+        totalCount,
+        totalPages
+      },
+      counts
+    });
   } catch (error: any) {
     return sendServerError(res, error, 'adminListJackpotRooms');
   }

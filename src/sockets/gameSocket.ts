@@ -300,6 +300,31 @@ export const setupGameSockets = (io: Server) => {
         if (!quiz) {
           return socket.emit('error', { message: 'Quiz not found' });
         }
+        const isJackpotBackedQuiz = Boolean(
+          quiz.isJackpot ||
+          (await GameSession.exists({ quiz: quiz._id, isJackpot: true }))
+        );
+        if (isJackpotBackedQuiz) {
+          const isCreator = quiz.creator?.toString() === socket.userId;
+          const [hasFinishedJackpot, hasUnfinishedOrRefundedJackpot] = await Promise.all([
+            GameSession.exists({
+              quiz: quiz._id,
+              isJackpot: true,
+              state: 'FINISHED',
+              'jackpot.refundProcessedAt': { $exists: false }
+            }),
+            GameSession.exists({
+              quiz: quiz._id,
+              isJackpot: true,
+              state: { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD', 'CANCELLED'] }
+            })
+          ]);
+          if (!isCreator || !hasFinishedJackpot || hasUnfinishedOrRefundedJackpot) {
+            return socket.emit('error', {
+              message: 'Unplayed, active, or refunded Jackpot quizzes cannot be hosted in a normal room until played and completed.'
+            });
+          }
+        }
 
         // Fetch system configurations
         const config = await getGlobalConfig();

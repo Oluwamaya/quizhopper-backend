@@ -43,6 +43,7 @@ const wrapEmailLayout = (title: string, bodyHtml: string): string => `
           <tr>
             <td style="padding:18px 28px;border-top:1px solid #261e44;text-align:center;font-size:12px;color:#718096;">
               Quiz Hopper &bull; A product of Mayacode Technologies<br/>
+              Need help? Email <a href="mailto:${escapeHtml(env.ZEPTO_MAIL_SUPPORT_EMAIL)}" style="color:#90cdf4;text-decoration:none;">${escapeHtml(env.ZEPTO_MAIL_SUPPORT_EMAIL)}</a><br/>
               If you did not expect this email, you can safely ignore it.
             </td>
           </tr>
@@ -58,9 +59,20 @@ export interface SendEmailInput {
   toName?: string;
   subject: string;
   html: string;
+  /** Send from support@quizhopper.online (for payouts, refunds, security help) instead of noreply@ */
+  useSupportSender?: boolean;
+  /** Attach support@quizhopper.online as Reply-To (default: true) */
+  replyToSupport?: boolean;
 }
 
-export const sendEmail = async ({ to, toName, subject, html }: SendEmailInput): Promise<{ sent: boolean; error?: string }> => {
+export const sendEmail = async ({
+  to,
+  toName,
+  subject,
+  html,
+  useSupportSender = false,
+  replyToSupport = true
+}: SendEmailInput): Promise<{ sent: boolean; error?: string }> => {
   if (!to || !to.includes('@')) {
     return { sent: false, error: 'Invalid recipient email' };
   }
@@ -68,6 +80,35 @@ export const sendEmail = async ({ to, toName, subject, html }: SendEmailInput): 
   if (!isEmailConfigured()) {
     console.warn(`[ZeptoMail] API key not configured — skipping live send to ${to} (Subject: "${subject}")`);
     return { sent: false, error: 'Email service not configured' };
+  }
+
+  const fromAddress = useSupportSender ? env.ZEPTO_MAIL_SUPPORT_EMAIL : env.ZEPTO_MAIL_FROM_EMAIL;
+  const fromName = useSupportSender ? env.ZEPTO_MAIL_SUPPORT_NAME : env.ZEPTO_MAIL_FROM_NAME;
+
+  const payload: Record<string, any> = {
+    from: {
+      address: fromAddress,
+      name: fromName
+    },
+    to: [
+      {
+        email_address: {
+          address: to,
+          name: toName || to.split('@')[0]
+        }
+      }
+    ],
+    subject,
+    htmlbody: html
+  };
+
+  if (replyToSupport && env.ZEPTO_MAIL_SUPPORT_EMAIL) {
+    payload.reply_to = [
+      {
+        address: env.ZEPTO_MAIL_SUPPORT_EMAIL,
+        name: env.ZEPTO_MAIL_SUPPORT_NAME
+      }
+    ];
   }
 
   try {
@@ -78,22 +119,7 @@ export const sendEmail = async ({ to, toName, subject, html }: SendEmailInput): 
         'Content-Type': 'application/json',
         Authorization: formatZeptoAuthHeader(env.ZEPTO_MAIL_API_KEY)
       },
-      body: JSON.stringify({
-        from: {
-          address: env.ZEPTO_MAIL_FROM_EMAIL,
-          name: env.ZEPTO_MAIL_FROM_NAME
-        },
-        to: [
-          {
-            email_address: {
-              address: to,
-              name: toName || to.split('@')[0]
-            }
-          }
-        ],
-        subject,
-        htmlbody: html
-      })
+      body: JSON.stringify(payload)
     });
 
     if (!response.ok) {
@@ -152,13 +178,14 @@ export const sendPasswordChangedEmail = async (params: { to: string; name: strin
   const bodyHtml = `
     <p style="margin:0 0 14px;">Hi ${escapeHtml(params.name)},</p>
     <p style="margin:0 0 14px;">Your Quiz Hopper password was just updated. For your security, any previous active sessions on other devices have been signed out.</p>
-    <p style="margin:0;font-size:13px;color:#feb2b2;">If you did not make this change, reset your password immediately or contact Quiz Hopper support.</p>`;
+    <p style="margin:0;font-size:13px;color:#feb2b2;">If you did not make this change, reset your password immediately or reply directly to this email (<a href="mailto:${escapeHtml(env.ZEPTO_MAIL_SUPPORT_EMAIL)}" style="color:#feb2b2;">${escapeHtml(env.ZEPTO_MAIL_SUPPORT_EMAIL)}</a>).</p>`;
 
   return sendEmail({
     to: params.to,
     toName: params.name,
     subject: 'Security Alert: Your Quiz Hopper password was updated',
-    html: wrapEmailLayout('Account Security Notice', bodyHtml)
+    html: wrapEmailLayout('Account Security Notice', bodyHtml),
+    useSupportSender: true
   });
 };
 
@@ -190,7 +217,8 @@ export const sendJackpotWinnerEmail = async (params: {
     to: params.to,
     toName: params.name,
     subject: `🏆 You Won #${params.rank} in "${params.roomTitle}" (${params.prizeLabel})!`,
-    html: wrapEmailLayout('Jackpot Winner Notification', bodyHtml)
+    html: wrapEmailLayout('Jackpot Winner Notification', bodyHtml),
+    useSupportSender: true
   });
 };
 
@@ -208,13 +236,14 @@ export const sendJackpotRefundEmail = async (params: {
       <p style="margin:0 0 6px;"><strong style="color:#68d391;">Refunded:</strong> +${params.coinsRefunded} Coins</p>
       <p style="margin:0;"><strong style="color:#68d391;">Reason:</strong> ${escapeHtml(params.reason)}</p>
     </div>
-    <p style="margin:0;font-size:13px;color:#a0aec0;">Your updated coin balance is already live in your dashboard.</p>`;
+    <p style="margin:0;font-size:13px;color:#a0aec0;">Your updated coin balance is already live in your dashboard. Reply directly to this email if you need any help.</p>`;
 
   return sendEmail({
     to: params.to,
     toName: params.name,
     subject: `Refund Processed: +${params.coinsRefunded} Coins from "${params.roomTitle}"`,
-    html: wrapEmailLayout('Jackpot Coin Refund', bodyHtml)
+    html: wrapEmailLayout('Jackpot Coin Refund', bodyHtml),
+    useSupportSender: true
   });
 };
 

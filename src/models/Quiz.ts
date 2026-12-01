@@ -16,6 +16,7 @@ export interface IQuiz extends Document {
   priceCoins: number;                       // Price in Coins (0 for free, max 10)
   isPublishedToMarketplace: boolean;
   isDefault: boolean;                       // True for Current Affairs, Software Dev testing quizzes
+  isJackpot?: boolean;                      // True for backing quizzes created exclusively for Jackpot Rooms
   createdAt: Date;
 }
 
@@ -35,6 +36,7 @@ const QuizSchema = new Schema<IQuiz>({
   priceCoins: { type: Number, default: 0, max: 10 },
   isPublishedToMarketplace: { type: Boolean, default: false },
   isDefault: { type: Boolean, default: false },
+  isJackpot: { type: Boolean, default: false },
   createdAt: { type: Date, default: Date.now }
 });
 
