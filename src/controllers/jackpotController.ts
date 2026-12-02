@@ -519,6 +519,8 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       playerLimit,
       entryCostCoins,
       defaultTimeLimit,
+      autoNext,
+      autoNextDelaySeconds,
       scheduledAt,
       notifyPlayers,
       questions
@@ -542,6 +544,12 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     if (!Number.isInteger(parsedTimer) || parsedTimer < 5 || parsedTimer > 120) {
       return res.status(400).json({ success: false, message: 'Timer per question must be between 5 and 120 seconds' });
     }
+
+    const parsedAutoNext = Boolean(autoNext);
+    const rawAutoDelay = autoNextDelaySeconds === undefined ? 5 : Number(autoNextDelaySeconds);
+    const parsedAutoNextDelay = Number.isFinite(rawAutoDelay)
+      ? Math.min(15, Math.max(3, Math.round(rawAutoDelay)))
+      : 5;
 
     // Validate winnerCount (1..5) and per-rank Naira prize breakdown
     const parsedWinnerCount = winnerCount !== undefined
@@ -691,6 +699,8 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         backgroundMusic: 'off',
         playerLimit: parsedLimit,
         chatEnabled: true,
+        autoNext: parsedAutoNext,
+        autoNextDelaySeconds: parsedAutoNextDelay,
         players: [],
         isJackpot: true,
         jackpot: {
@@ -869,6 +879,8 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         playerLimit: session.playerLimit,
         totalQuestions: randomizedQuestions.length,
         defaultTimeLimit: parsedTimer,
+        autoNext: parsedAutoNext,
+        autoNextDelaySeconds: parsedAutoNextDelay,
         scheduledAt: session.jackpot?.scheduledAt || null,
         state: session.state,
         chatEnabled: session.chatEnabled
@@ -1010,6 +1022,8 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
         playersJoined: s.players.length,
         totalQuestions: s.randomizedQuestions?.length || 0,
         defaultTimeLimit: s.jackpot?.defaultTimeLimit ?? 15,
+        autoNext: Boolean(s.autoNext),
+        autoNextDelaySeconds: s.autoNextDelaySeconds || 5,
         scheduledAt: s.jackpot?.scheduledAt || null,
         state: s.state,
         cancelReason: s.jackpot?.cancelReason,
@@ -1085,6 +1099,8 @@ export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response)
         playersJoined: session.players.length,
         totalQuestions: session.randomizedQuestions?.length || 0,
         defaultTimeLimit: session.jackpot.defaultTimeLimit,
+        autoNext: Boolean(session.autoNext),
+        autoNextDelaySeconds: session.autoNextDelaySeconds || 5,
         scheduledAt: session.jackpot.scheduledAt || null,
         state: session.state,
         cancelReason: session.jackpot.cancelReason,
