@@ -46,6 +46,9 @@ const activeTimers: { [gamePin: string]: NodeJS.Timeout } = {};
 const lobbyUpdateTimers: { [gamePin: string]: NodeJS.Timeout } = {};
 const autoNextTimers: { [gamePin: string]: NodeJS.Timeout } = {};
 const autoNextDeadlines: { [gamePin: string]: number } = {};
+const getReadyTimers: { [gamePin: string]: NodeJS.Timeout } = {};
+const getReadyDeadlines: { [gamePin: string]: number } = {};
+const GET_READY_SECONDS = 3;
 const LOBBY_UPDATE_COALESCE_MS = 250;
 
 const clearAutoNextTimer = (gamePin: string) => {
@@ -56,10 +59,32 @@ const clearAutoNextTimer = (gamePin: string) => {
   delete autoNextDeadlines[gamePin];
 };
 
+const clearGetReadyTimer = (gamePin: string) => {
+  if (getReadyTimers[gamePin]) {
+    clearTimeout(getReadyTimers[gamePin]);
+    delete getReadyTimers[gamePin];
+  }
+  delete getReadyDeadlines[gamePin];
+};
+
 const clampAutoNextDelay = (val: unknown): number => {
   const n = Number(val);
   if (!Number.isFinite(n)) return 5;
   return Math.min(15, Math.max(3, Math.round(n)));
+};
+
+const computeOptionCounts = (players: any[], questionIndex: number, options: string[]): number[] => {
+  const counts = options.map(() => 0);
+  if (!Array.isArray(players) || !options.length) return counts;
+  for (const p of players) {
+    const ans = Array.isArray(p?.answers)
+      ? p.answers.find((a: any) => a.questionIndex === questionIndex)
+      : null;
+    if (!ans || typeof ans.selectedAnswer !== 'string') continue;
+    const idx = options.indexOf(ans.selectedAnswer);
+    if (idx !== -1) counts[idx]++;
+  }
+  return counts;
 };
 
 const scheduleLobbyUpdate = (io: Server | undefined | null, gamePin: string) => {
@@ -155,6 +180,7 @@ export const clearRoomMemory = (gamePin: string) => {
     delete lobbyUpdateTimers[gamePin];
   }
   clearAutoNextTimer(gamePin);
+  clearGetReadyTimer(gamePin);
 };
 
 // Registers a newly created room (e.g. from the HTTP Jackpot controller) into
@@ -333,7 +359,7 @@ export const setupGameSockets = (io: Server) => {
             GameSession.exists({
               quiz: quiz._id,
               isJackpot: true,
-              state: { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD', 'CANCELLED'] }
+              state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD', 'CANCELLED'] }
             })
           ]);
           if (!isCreator || !hasFinishedJackpot || hasUnfinishedOrRefundedJackpot) {
@@ -566,10 +592,8 @@ export const setupGameSockets = (io: Server) => {
           return socket.emit('error', { message: 'Quiz questions not found' });
         }
 
-        // Set state to active and lock Manual vs Auto-Next progression for the entire match
-        session.state = 'QUESTION_ACTIVE';
-        session.currentQuestionIndex = 0;
-        session.questionActiveSince = new Date(Date.now() + 2000);
+        // Lock Manual vs Auto-Next progression for the entire match, then enter
+        // a 3-second Get Ready countdown so every player can prepare before Q1 starts.
         session.backgroundMusic = backgroundMusic || 'off';
         if (!session.isJackpot) {
           if (typeof autoNext === 'boolean') {
@@ -582,10 +606,13 @@ export const setupGameSockets = (io: Server) => {
         session.autoNext = Boolean(session.autoNext);
         session.autoNextDelaySeconds = clampAutoNextDelay(session.autoNextDelaySeconds);
 
+        const countdownEndsAt = Date.now() + GET_READY_SECONDS * 1000;
+        session.state = 'GET_READY';
+        session.currentQuestionIndex = 0;
+
         const startUpdate: any = {
-          state: 'QUESTION_ACTIVE',
+          state: 'GET_READY',
           currentQuestionIndex: 0,
-          questionActiveSince: session.questionActiveSince,
           backgroundMusic: session.backgroundMusic,
           autoNext: session.autoNext,
           autoNextDelaySeconds: session.autoNextDelaySeconds
@@ -598,47 +625,23 @@ export const setupGameSockets = (io: Server) => {
         GameSession.findByIdAndUpdate(session._id, startUpdate)
           .catch(err => console.error('DB Update error:', err));
 
-        // Update cache. Non-blocking: even once-per-question writes shouldn't
-        // block the response on a network round-trip — measured on a 100-player
-        // room, the payload itself (all players' accumulated answers) grows
-        // large enough over a long quiz that a single blocking write here
-        // still added a real, growing delay between questions.
         syncSession(gamePin, session);
 
         if (session.isJackpot) {
           emitJackpotLiveUpdate(io);
         }
 
-        const firstQuestion = questions[0];
-
-        // Broadcast to room that the game has started (with locked progression config)
+        // Broadcast to room that the game has started with the 3s prep countdown
         io.to(`room:${gamePin}`).emit('game_started', {
           autoNext: session.autoNext,
-          autoNextDelaySeconds: session.autoNextDelaySeconds
+          autoNextDelaySeconds: session.autoNextDelaySeconds,
+          questionIndex: 0,
+          totalQuestions: questions.length,
+          seconds: GET_READY_SECONDS,
+          countdownEndsAt
         });
 
-        // Delay emitting the first question by 2000ms to allow client-side page routing to mount GameRoom
-        setTimeout(() => {
-          const liveSession = activeSessions[gamePin];
-          if (!liveSession || liveSession.state !== 'QUESTION_ACTIVE') return;
-
-          liveSession.questionActiveSince = new Date();
-          GameSession.findByIdAndUpdate(liveSession._id, {
-            questionActiveSince: liveSession.questionActiveSince
-          }).catch(err => console.error('DB Update error:', err));
-
-          io.to(`room:${gamePin}`).emit('question_start', {
-            questionIndex: 0,
-            questionText: firstQuestion.question,
-            options: firstQuestion.options,
-            timeLimit: firstQuestion.timeLimit,
-            totalQuestions: questions.length,
-            backgroundMusic: liveSession.backgroundMusic || 'off'
-          });
-
-          // Start countdown timer
-          startCountdown(io, gamePin, firstQuestion.timeLimit);
-        }, 2000);
+        launchQuestionWithCountdown(io, gamePin, session, questions, 0, countdownEndsAt);
 
       } catch (err: any) {
         emitSocketError(socket, err, 'host_start_game');
@@ -1192,6 +1195,10 @@ export const setupGameSockets = (io: Server) => {
       const questions = getSessionQuestions(session, quiz);
       let activeQuestionData = null;
       let secondsRemaining = 0;
+      let answeredCount = 0;
+      let totalActivePlayers = (session.players || []).length;
+      let correctOption = '';
+      let optionCounts: number[] = [];
 
       if (session.state === 'QUESTION_ACTIVE' && questions.length > 0) {
         const currentQuestion = questions[session.currentQuestionIndex];
@@ -1205,6 +1212,24 @@ export const setupGameSockets = (io: Server) => {
             timeLimit: currentQuestion.timeLimit,
             totalQuestions: questions.length
           };
+          for (const p of session.players || []) {
+            if (Array.isArray(p.answers) && p.answers.some((ans: any) => ans.questionIndex === session.currentQuestionIndex)) {
+              answeredCount++;
+            }
+          }
+        }
+      } else if (session.state === 'SCOREBOARD' && questions.length > 0) {
+        const currentQuestion = questions[session.currentQuestionIndex];
+        if (currentQuestion) {
+          activeQuestionData = {
+            questionIndex: session.currentQuestionIndex,
+            questionText: currentQuestion.question,
+            options: currentQuestion.options,
+            timeLimit: currentQuestion.timeLimit,
+            totalQuestions: questions.length
+          };
+          correctOption = currentQuestion.correctOption || '';
+          optionCounts = computeOptionCounts(session.players || [], session.currentQuestionIndex, currentQuestion.options || []);
         }
       }
 
@@ -1236,11 +1261,16 @@ export const setupGameSockets = (io: Server) => {
         lobbyMusic: session.lobbyMusic || 'off',
         players: session.players.map((p: any) => ({ nickname: p.nickname, avatar: p.avatar, mutedInChat: !!p.mutedInChat })),
         activeQuestion: activeQuestionData,
+        answeredCount,
+        totalActivePlayers,
+        correctOption,
+        optionCounts,
         leaderboard: mappedLeaderboard,
         chatEnabled: session.chatEnabled !== false,
         autoNext: Boolean(session.autoNext),
         autoNextDelaySeconds: clampAutoNextDelay(session.autoNextDelaySeconds),
         autoNextAt: session.state === 'SCOREBOARD' ? (autoNextDeadlines[gamePin] || null) : null,
+        countdownEndsAt: session.state === 'GET_READY' ? (getReadyDeadlines[gamePin] || null) : null,
         chatMessages: session.chatMessages || [],
         isJackpot: !!session.isJackpot,
         jackpot: session.isJackpot && session.jackpot
@@ -1478,7 +1508,15 @@ export const setupGameSockets = (io: Server) => {
 
           const allAnswered = answeredCount >= joinedPlayersCount && joinedPlayersCount > 0;
 
-          return { status: 'ok' as const, isCorrect, scoreAwarded, totalScore: player.score, allAnswered };
+          return {
+            status: 'ok' as const,
+            isCorrect,
+            scoreAwarded,
+            totalScore: player.score,
+            allAnswered,
+            answeredCount,
+            totalPlayers: joinedPlayersCount || session.players.length
+          };
         });
 
         if (result.status === 'error') {
@@ -1486,6 +1524,10 @@ export const setupGameSockets = (io: Server) => {
         }
 
         socket.emit('answer_received', { isCorrect: result.isCorrect, scoreAwarded: result.scoreAwarded, totalScore: result.totalScore });
+        io.to(`room:${gamePin}`).emit('answer_count_update', {
+          answeredCount: result.answeredCount,
+          totalPlayers: result.totalPlayers
+        });
 
         if (result.allAnswered) {
           console.log(`All players in room:${gamePin} answered. Ending question early.`);
@@ -1692,8 +1734,16 @@ const endQuestion = async (io: Server, gamePin: string) => {
           }, autoNextDelay * 1000);
         }
 
+        const optionCounts = computeOptionCounts(
+          session.players || [],
+          session.currentQuestionIndex,
+          currentQuestion.options || []
+        );
+
         io.to(`room:${gamePin}`).emit('question_ended', {
           correctOption: currentQuestion.correctOption,
+          options: currentQuestion.options || [],
+          optionCounts,
           leaderboard: leaderboardPayload,
           autoNext: autoNextEnabled,
           autoNextDelaySeconds: autoNextEnabled ? autoNextDelay : 0,
@@ -1704,6 +1754,95 @@ const endQuestion = async (io: Server, gamePin: string) => {
   } catch (err) {
     console.error('Error ending question:', err);
   }
+};
+
+// Launches any question (Q1 on Start Game, or Q2..Qn on Next Question / Auto-Next)
+// with a 3-second Get Ready preparation countdown before the answer clock begins.
+const launchQuestionWithCountdown = (
+  io: Server,
+  gamePin: string,
+  session: any,
+  questions: any[],
+  questionIndex: number,
+  explicitEndsAt?: number
+) => {
+  clearAutoNextTimer(gamePin);
+  clearGetReadyTimer(gamePin);
+  if (activeTimers[gamePin]) {
+    clearTimeout(activeTimers[gamePin]);
+    delete activeTimers[gamePin];
+  }
+
+  const countdownEndsAt = explicitEndsAt || (Date.now() + GET_READY_SECONDS * 1000);
+  const delayMs = Math.max(500, countdownEndsAt - Date.now());
+
+  session.state = 'GET_READY';
+  session.currentQuestionIndex = questionIndex;
+  getReadyDeadlines[gamePin] = countdownEndsAt;
+
+  GameSession.findByIdAndUpdate(session._id, {
+    state: 'GET_READY',
+    currentQuestionIndex: questionIndex
+  }).catch(err => console.error('DB Update error:', err));
+
+  syncSession(gamePin, session);
+
+  io.to(`room:${gamePin}`).emit('question_countdown', {
+    questionIndex,
+    totalQuestions: questions.length,
+    seconds: GET_READY_SECONDS,
+    countdownEndsAt,
+    backgroundMusic: session.backgroundMusic || 'off'
+  });
+
+  getReadyTimers[gamePin] = setTimeout(() => {
+    delete getReadyTimers[gamePin];
+    delete getReadyDeadlines[gamePin];
+
+    void withRoomLock(gamePin, async () => {
+      const liveSession = await getActiveSession(gamePin);
+      if (
+        !liveSession ||
+        liveSession.state !== 'GET_READY' ||
+        liveSession.currentQuestionIndex !== questionIndex
+      ) {
+        return;
+      }
+
+      let quiz = activeQuizzes[gamePin];
+      if (!quiz && !liveSession.randomizedQuestions?.length) {
+        quiz = await Quiz.findById(liveSession.quiz);
+        if (!quiz) return;
+        activeQuizzes[gamePin] = quiz;
+      }
+
+      const liveQuestions = getSessionQuestions(liveSession, quiz);
+      const activeQ = liveQuestions[questionIndex];
+      if (!activeQ) return;
+
+      liveSession.state = 'QUESTION_ACTIVE';
+      liveSession.questionActiveSince = new Date();
+
+      GameSession.findByIdAndUpdate(liveSession._id, {
+        state: 'QUESTION_ACTIVE',
+        currentQuestionIndex: questionIndex,
+        questionActiveSince: liveSession.questionActiveSince
+      }).catch(err => console.error('DB Update error:', err));
+
+      syncSession(gamePin, liveSession);
+
+      io.to(`room:${gamePin}`).emit('question_start', {
+        questionIndex,
+        questionText: activeQ.question,
+        options: activeQ.options,
+        timeLimit: activeQ.timeLimit,
+        totalQuestions: liveQuestions.length,
+        backgroundMusic: liveSession.backgroundMusic || 'off'
+      });
+
+      startCountdown(io, gamePin, activeQ.timeLimit);
+    }).catch((err) => console.error('Get Ready launch error:', err));
+  }, delayMs);
 };
 
 // Shared room-locked progression helper used by both manual host_next_question
@@ -1730,30 +1869,7 @@ const advanceToNextQuestion = async (io: Server, gamePin: string) => {
         return;
       }
 
-      session.state = 'QUESTION_ACTIVE';
-      session.currentQuestionIndex = nextIndex;
-      session.questionActiveSince = new Date();
-
-      GameSession.findByIdAndUpdate(session._id, {
-        state: 'QUESTION_ACTIVE',
-        currentQuestionIndex: nextIndex,
-        questionActiveSince: session.questionActiveSince
-      }).catch(err => console.error('DB Update error:', err));
-
-      syncSession(gamePin, session);
-
-      const nextQuestion = questions[nextIndex];
-
-      io.to(`room:${gamePin}`).emit('question_start', {
-        questionIndex: nextIndex,
-        questionText: nextQuestion.question,
-        options: nextQuestion.options,
-        timeLimit: nextQuestion.timeLimit,
-        totalQuestions: questions.length,
-        backgroundMusic: session.backgroundMusic || 'off'
-      });
-
-      startCountdown(io, gamePin, nextQuestion.timeLimit);
+      launchQuestionWithCountdown(io, gamePin, session, questions, nextIndex);
     });
   } catch (err) {
     console.error('Error advancing to next question:', err);

@@ -21,15 +21,15 @@ import {
   buyCoins
 } from '../controllers/authController';
 import { protect } from '../middlewares/authMiddleware';
-import { authLimiter } from '../middlewares/rateLimiters';
+import { authLimiter, signupLimiter } from '../middlewares/rateLimiters';
 
 const router = Router();
 
 // Standard Auth Mappings
-router.post('/register', authLimiter, register);
+router.post('/register', signupLimiter, register);
 router.post('/login', authLimiter, login);
-router.post('/verify-email', authLimiter, verifyEmail);
-router.post('/resend-verification', authLimiter, resendVerificationEmail);
+router.post('/verify-email', signupLimiter, verifyEmail);
+router.post('/resend-verification', signupLimiter, resendVerificationEmail);
 
 // Isolated Admin Login Mapping
 router.post('/admin-login', authLimiter, adminLogin);

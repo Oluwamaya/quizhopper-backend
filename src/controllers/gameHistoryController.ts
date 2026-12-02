@@ -1,9 +1,55 @@
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { GameSession } from '../models/GameSession';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { getGlobalConfig } from '../models/AppConfig';
 import { sendServerError } from '../middlewares/errorHandler';
 import { getSessionQuestions, rankJackpotPlayers } from '../services/jackpotService';
+
+// Public, read-only room metadata for WhatsApp / Open Graph social link previews.
+// Exposes zero sensitive host/player PII — only the room title, PIN, question count,
+// and (for Jackpot/Creator rooms) prize label, entry cost, and schedule.
+export const getPublicRoomShareMeta = async (req: Request, res: Response) => {
+  try {
+    const rawPin = String(req.params.pin || '').replace(/[^0-9]/g, '');
+    if (rawPin.length < 4 || rawPin.length > 8) {
+      return res.status(400).json({ success: false, message: 'Invalid room PIN' });
+    }
+
+    const session: any = await GameSession.findOne({ gamePin: rawPin })
+      .sort({ createdAt: -1 })
+      .populate('quiz', 'title questions')
+      .lean();
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Room not found' });
+    }
+
+    const questions = getSessionQuestions(session, session.quiz);
+    const isJackpot = Boolean(session.isJackpot);
+    const title = isJackpot
+      ? (session.jackpot?.title || session.quiz?.title || 'Live Jackpot Trivia')
+      : (session.quiz?.title || 'Live Quiz Session');
+
+    res.setHeader('Cache-Control', 'public, max-age=30, s-maxage=30');
+    return res.status(200).json({
+      success: true,
+      room: {
+        gamePin: session.gamePin,
+        title,
+        isJackpot,
+        roomCategory: isJackpot ? (session.jackpot?.roomCategory || 'jackpot') : 'standard',
+        prizeLabel: isJackpot ? (session.jackpot?.prizeLabel || '') : '',
+        entryCostCoins: isJackpot ? Number(session.jackpot?.entryCostCoins ?? 0) : 0,
+        playerLimit: Number(session.playerLimit || 10),
+        totalQuestions: questions.length,
+        scheduledAt: isJackpot ? (session.jackpot?.scheduledAt || null) : null,
+        state: session.state
+      }
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'getPublicRoomShareMeta');
+  }
+};
 
 // Retrieve current platform pricing: hosting capacity costs and the coin exchange rate
 export const getHostingPricing = async (req: AuthRequest, res: Response) => {

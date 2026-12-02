@@ -1,8 +1,11 @@
 import { Router } from 'express';
-import { getGameHistory, getHostingPricing, deleteGameHistory } from '../controllers/gameHistoryController';
+import { getGameHistory, getHostingPricing, deleteGameHistory, getPublicRoomShareMeta } from '../controllers/gameHistoryController';
 import { protect } from '../middlewares/authMiddleware';
 
 const router = Router();
+
+// Public read-only room metadata for WhatsApp / Open Graph invite link previews
+router.get('/share-meta/:pin', getPublicRoomShareMeta);
 
 // Retrieve game session host history
 router.get('/history', protect, getGameHistory);

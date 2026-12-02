@@ -303,7 +303,7 @@ export const cancelAndRefundJackpotRoom = async (
 
   // Transition any unfinished Jackpot room to CANCELLED. Never cancel a FINISHED room.
   let session = await GameSession.findOneAndUpdate(
-    { ...filter, state: { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD'] } },
+    { ...filter, state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] } },
     {
       $set: {
         state: 'CANCELLED',

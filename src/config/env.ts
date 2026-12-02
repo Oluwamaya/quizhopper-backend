@@ -107,6 +107,9 @@ export const env = {
   ZEPTO_MAIL_SUPPORT_EMAIL: process.env.ZEPTO_MAIL_SUPPORT_EMAIL || 'support@quizhopper.online',
   ZEPTO_MAIL_SUPPORT_NAME: process.env.ZEPTO_MAIL_SUPPORT_NAME || 'Quiz Hopper Support',
 
-  // Anti-multi-account registration guard: max accounts permitted per client IP.
-  MAX_ACCOUNTS_PER_IP: Math.max(1, Number(process.env.MAX_ACCOUNTS_PER_IP) || (isProduction ? 2 : 10))
+  // Anti-multi-account registration guard: max accounts permitted per client IP
+  // within a rolling 24-hour window. Set generously by default so users sharing
+  // a school, church, office Wi-Fi, event hotspot, or Nigerian mobile-carrier
+  // CGNAT IP are never falsely blocked while automated bot floods are still stopped.
+  MAX_ACCOUNTS_PER_IP: Math.max(1, Number(process.env.MAX_ACCOUNTS_PER_IP) || (isProduction ? 50 : 100))
 };

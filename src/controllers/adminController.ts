@@ -137,7 +137,7 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
       GameSession.countDocuments({ state: 'FINISHED' }),
       GameSession.countDocuments({ isJackpot: { $ne: true }, state: { $nin: ['FINISHED', 'CANCELLED'] } }),
       GameSession.countDocuments({ isJackpot: { $ne: true }, state: 'FINISHED' }),
-      GameSession.countDocuments({ isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' }, state: { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD'] } }),
+      GameSession.countDocuments({ isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' }, state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] } }),
       GameSession.countDocuments({ isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' }, state: 'FINISHED' }),
       GameSession.countDocuments({ isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' }, state: 'CANCELLED' }),
       JackpotEntry.countDocuments({ status: 'paid' }),

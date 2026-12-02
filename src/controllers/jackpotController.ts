@@ -94,7 +94,7 @@ export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
           'jackpot.roomCategory': { $ne: 'creator' },
           $or: [
             { state: 'LOBBY' },
-            { state: { $in: ['QUESTION_ACTIVE', 'SCOREBOARD'] }, 'players.userId': userId }
+            { state: { $in: ['GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }, 'players.userId': userId }
           ]
         }
       : { isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' }, state: 'LOBBY' };
@@ -707,7 +707,7 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
     const queryFilter: any = { ...baseOwnershipFilter };
 
     if (statusParam === 'live') {
-      queryFilter.state = { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD'] };
+      queryFilter.state = { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] };
     } else if (statusParam === 'finished') {
       queryFilter.state = 'FINISHED';
     } else if (statusParam === 'cancelled') {
@@ -754,7 +754,7 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
     for (const bucket of statusBuckets) {
       const c = bucket.count || 0;
       counts.all += c;
-      if (bucket._id === 'LOBBY' || bucket._id === 'QUESTION_ACTIVE' || bucket._id === 'SCOREBOARD') {
+      if (bucket._id === 'LOBBY' || bucket._id === 'GET_READY' || bucket._id === 'QUESTION_ACTIVE' || bucket._id === 'SCOREBOARD') {
         counts.live += c;
       } else if (bucket._id === 'FINISHED') {
         counts.finished += c;

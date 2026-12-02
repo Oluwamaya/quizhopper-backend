@@ -37,8 +37,8 @@ const BLOCKED_BOT_PATTERN = new RegExp(
   'i'
 );
 
-// Paths that receive legitimate server-to-server traffic (payment webhooks, health checks)
-const EXEMPT_PATHS = ['/health', '/robots.txt', '/api/wallet/paystack/webhook'];
+// Paths that receive legitimate server-to-server traffic (payment webhooks, health checks, social link previews)
+const EXEMPT_PATHS = ['/health', '/robots.txt', '/api/wallet/paystack/webhook', '/api/games/share-meta'];
 
 export const blockAiScrapersAndCloners = (req: Request, res: Response, next: NextFunction) => {
   if (EXEMPT_PATHS.some((prefix) => req.path.startsWith(prefix))) {
