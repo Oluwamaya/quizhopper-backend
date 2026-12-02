@@ -10,15 +10,31 @@ export const generalApiLimiter = rateLimit({
   message: { success: false, message: 'Too many requests. Please try again later.' }
 });
 
-// Tight limiter for credential-guessing surfaces (register/login/admin-login/
-// password reset/dev-login).
+// Tight limiter for credential-guessing surfaces (login/admin-login/password reset).
+// Keyed by IP + target email (when present) so one attendee mistyping their password
+// on a shared school/church/office Wi-Fi or mobile carrier NAT never locks out others.
 export const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 10,
+  limit: 15,
   standardHeaders: true,
   legacyHeaders: false,
   skipSuccessfulRequests: true,
-  message: { success: false, message: 'Too many attempts. Please try again in 15 minutes.' }
+  keyGenerator: (req) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    return email ? `${req.ip}:${email}` : String(req.ip || 'unknown');
+  },
+  message: { success: false, message: 'Too many failed attempts for this account. Please try again in 15 minutes.' }
+});
+
+// Generous registration & email-verification limiter designed for shared-location
+// events (classrooms, churches, offices, and Nigerian mobile carrier NATs) where
+// many real people sign up simultaneously from the same public IP address.
+export const signupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 80,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many signup requests from this network right now. Please wait a few minutes and try again.' }
 });
 
 // File upload endpoint — cheap to abuse for disk-fill DoS.

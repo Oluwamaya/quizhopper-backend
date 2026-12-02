@@ -70,7 +70,7 @@ export interface IGameSession extends Document {
   gamePin: string; // 6-digit room code
   host: Schema.Types.ObjectId | string;
   quiz: Schema.Types.ObjectId | string;
-  state: 'LOBBY' | 'QUESTION_ACTIVE' | 'SCOREBOARD' | 'FINISHED' | 'CANCELLED';
+  state: 'LOBBY' | 'GET_READY' | 'QUESTION_ACTIVE' | 'SCOREBOARD' | 'FINISHED' | 'CANCELLED';
   currentQuestionIndex: number;
   questionActiveSince?: Date; // Timestamp when current question timer started
   players: IPlayer[];
@@ -164,7 +164,7 @@ const GameSessionSchema = new Schema<IGameSession>({
   gamePin: { type: String, required: true, unique: true },
   host: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   quiz: { type: Schema.Types.ObjectId, ref: 'Quiz', required: true },
-  state: { type: String, enum: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD', 'FINISHED', 'CANCELLED'], default: 'LOBBY' },
+  state: { type: String, enum: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD', 'FINISHED', 'CANCELLED'], default: 'LOBBY' },
   currentQuestionIndex: { type: Number, default: 0 },
   questionActiveSince: { type: Date },
   players: [PlayerSchema],

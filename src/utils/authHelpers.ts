@@ -52,39 +52,45 @@ export const canonicalizeEmail = (email: string): string => {
   return `${local}@${domain}`;
 };
 
-// Prevents one user from creating multiple accounts using different emails from
-// the same IP address. Loopback IPs in local development are exempted so local
-// testing is not blocked.
+// Prevents automated account-farming floods from a single IP address while
+// allowing legitimate groups sharing a location (schools, churches, offices,
+// event venues, or Nigerian mobile carrier CGNAT IPs) to sign up freely.
+// Loopback IPs in local development are exempted so local testing is not blocked.
 export const checkSignupIpEligibility = async (
   ip: string
 ): Promise<{ allowed: boolean; message?: string }> => {
   if (!ip) return { allowed: true };
   if (!env.isProduction && isLoopbackIp(ip)) return { allowed: true };
 
-  // Block if this IP already has an unverified pending signup within the last 24h
-  const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const pendingFromIp = await User.exists({
+  // Guard against automated unverified signup floods (same IP spamming >15 unverified
+  // accounts within 1 hour) without blocking a legitimate room of attendees signing up together.
+  const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+  const recentPendingFromIp = await User.countDocuments({
     signupIp: ip,
     status: 'pending',
-    createdAt: { $gte: oneDayAgo }
+    createdAt: { $gte: oneHourAgo }
   });
-  if (pendingFromIp) {
+  if (recentPendingFromIp >= 15) {
     return {
       allowed: false,
-      message: 'An unverified account was already registered from this network. Please verify your existing email before creating another account.'
+      message: 'Too many unverified signups from this network right now. Please verify an existing email or wait a few minutes before trying again.'
     };
   }
 
-  const accountsFromIp = await User.countDocuments({
+  // Rolling 24-hour ceiling per IP (instead of a permanent lifetime block, since
+  // Nigerian ISP/mobile carrier and venue Wi-Fi IPs are shared by many real users).
+  const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const accountsFromIpLast24h = await User.countDocuments({
     signupIp: ip,
     isAdmin: { $ne: true },
-    isSuperAdmin: { $ne: true }
+    isSuperAdmin: { $ne: true },
+    createdAt: { $gte: oneDayAgo }
   });
 
-  if (accountsFromIp >= env.MAX_ACCOUNTS_PER_IP) {
+  if (accountsFromIpLast24h >= env.MAX_ACCOUNTS_PER_IP) {
     return {
       allowed: false,
-      message: 'Too many accounts have been created from this network/IP address. Please sign in to your existing account or contact support.'
+      message: 'This network has reached today’s temporary signup limit. Please try again later or contact support.'
     };
   }
 

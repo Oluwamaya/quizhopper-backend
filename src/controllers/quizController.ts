@@ -179,7 +179,7 @@ export const getUserLibrary = async (req: AuthRequest, res: Response) => {
       GameSession.distinct('quiz', {
         host: userId,
         isJackpot: true,
-        state: { $in: ['LOBBY', 'QUESTION_ACTIVE', 'SCOREBOARD', 'CANCELLED'] }
+        state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD', 'CANCELLED'] }
       })
     ]);
 
