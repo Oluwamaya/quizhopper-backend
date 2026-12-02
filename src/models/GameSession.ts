@@ -69,6 +69,8 @@ export interface IGameSession extends Document {
   chatEnabled: boolean; // Host-controlled; defaults on. Chat messages
                         // themselves are never persisted anywhere — live
                         // broadcast only — so only this on/off flag lives here.
+  autoNext: boolean; // Host-controlled before quiz start (or in Jackpot/Creator room config); locked once started
+  autoNextDelaySeconds: number; // Seconds to show scoreboard before auto-advancing (3-15, default 5)
   isJackpot: boolean;
   jackpot?: IJackpotMeta;
   randomizedQuestions?: IQuestion[];
@@ -149,6 +151,8 @@ const GameSessionSchema = new Schema<IGameSession>({
   backgroundMusic: { type: String, default: 'off' },
   playerLimit: { type: Number, default: 10 },
   chatEnabled: { type: Boolean, default: true },
+  autoNext: { type: Boolean, default: false },
+  autoNextDelaySeconds: { type: Number, default: 5, min: 3, max: 15 },
   isJackpot: { type: Boolean, default: false },
   jackpot: { type: JackpotMetaSchema },
   randomizedQuestions: [SessionQuestionSchema],

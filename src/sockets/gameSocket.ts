@@ -44,7 +44,23 @@ const activeTimers: { [gamePin: string]: NodeJS.Timeout } = {};
 // reconnect within a few seconds, coalescing into a 250ms window turns 100
 // full-roster broadcasts × 100 recipients (10,000 deliveries) into ~4/sec.
 const lobbyUpdateTimers: { [gamePin: string]: NodeJS.Timeout } = {};
+const autoNextTimers: { [gamePin: string]: NodeJS.Timeout } = {};
+const autoNextDeadlines: { [gamePin: string]: number } = {};
 const LOBBY_UPDATE_COALESCE_MS = 250;
+
+const clearAutoNextTimer = (gamePin: string) => {
+  if (autoNextTimers[gamePin]) {
+    clearTimeout(autoNextTimers[gamePin]);
+    delete autoNextTimers[gamePin];
+  }
+  delete autoNextDeadlines[gamePin];
+};
+
+const clampAutoNextDelay = (val: unknown): number => {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 5;
+  return Math.min(15, Math.max(3, Math.round(n)));
+};
 
 const scheduleLobbyUpdate = (io: Server | undefined | null, gamePin: string) => {
   if (!io) return;
@@ -138,6 +154,7 @@ export const clearRoomMemory = (gamePin: string) => {
     clearTimeout(lobbyUpdateTimers[gamePin]);
     delete lobbyUpdateTimers[gamePin];
   }
+  clearAutoNextTimer(gamePin);
 };
 
 // Registers a newly created room (e.g. from the HTTP Jackpot controller) into
@@ -417,12 +434,54 @@ export const setupGameSockets = (io: Server) => {
           playerLimit,
           coinsDeducted: coinCost,
           remainingCoins: user.coins,
-          chatEnabled: sessionObj.chatEnabled !== false
+          chatEnabled: sessionObj.chatEnabled !== false,
+          autoNext: Boolean(sessionObj.autoNext),
+          autoNextDelaySeconds: clampAutoNextDelay(sessionObj.autoNextDelaySeconds)
         });
       } catch (err: any) {
         emitSocketError(socket, err, 'host_create_lobby');
       }
     });
+
+    // Host configures Manual vs Auto-Next Question progression BEFORE quiz start.
+    // Strictly locked for Jackpot/Creator rooms (configured at room creation) and
+    // strictly locked once the quiz starts (state !== 'LOBBY').
+    socket.on(
+      'host_set_auto_next',
+      async ({ gamePin, autoNext, autoNextDelaySeconds }: { gamePin: string; autoNext: boolean; autoNextDelaySeconds?: number }) => {
+        try {
+          const session = await getActiveSession(gamePin, 'LOBBY');
+          if (!session) {
+            return socket.emit('error', { message: 'Question progression can only be changed before the quiz starts' });
+          }
+          if (session.host.toString() !== socket.userId) {
+            return socket.emit('error', { message: 'Only the host can change lobby settings' });
+          }
+          if (session.isJackpot) {
+            return socket.emit('error', { message: 'Jackpot & Creator progression mode is locked at room creation' });
+          }
+
+          const nextAuto = Boolean(autoNext);
+          const nextDelay = clampAutoNextDelay(autoNextDelaySeconds ?? session.autoNextDelaySeconds);
+          session.autoNext = nextAuto;
+          session.autoNextDelaySeconds = nextDelay;
+
+          GameSession.findByIdAndUpdate(session._id, {
+            autoNext: nextAuto,
+            autoNextDelaySeconds: nextDelay
+          }).catch(err => console.error('DB AutoNext Update error:', err));
+
+          syncSession(gamePin, session);
+
+          io.to(`room:${gamePin}`).emit('auto_next_updated', {
+            autoNext: nextAuto,
+            autoNextDelaySeconds: nextDelay
+          });
+        } catch (err: any) {
+          emitSocketError(socket, err, 'host_set_auto_next');
+        }
+      }
+    );
 
     // Host changes lobby background music
     socket.on('host_change_lobby_music', async ({ gamePin, lobbyMusic }: { gamePin: string; lobbyMusic: string }) => {
@@ -441,7 +500,19 @@ export const setupGameSockets = (io: Server) => {
     });
 
     // 2. Host starts the game
-    socket.on('host_start_game', async ({ gamePin, backgroundMusic }: { gamePin: string; backgroundMusic?: string }) => {
+    socket.on(
+      'host_start_game',
+      async ({
+        gamePin,
+        backgroundMusic,
+        autoNext,
+        autoNextDelaySeconds
+      }: {
+        gamePin: string;
+        backgroundMusic?: string;
+        autoNext?: boolean;
+        autoNextDelaySeconds?: number;
+      }) => {
       try {
         const session = await getActiveSession(gamePin, 'LOBBY');
 
@@ -495,17 +566,29 @@ export const setupGameSockets = (io: Server) => {
           return socket.emit('error', { message: 'Quiz questions not found' });
         }
 
-        // Set state to active
+        // Set state to active and lock Manual vs Auto-Next progression for the entire match
         session.state = 'QUESTION_ACTIVE';
         session.currentQuestionIndex = 0;
         session.questionActiveSince = new Date(Date.now() + 2000);
         session.backgroundMusic = backgroundMusic || 'off';
+        if (!session.isJackpot) {
+          if (typeof autoNext === 'boolean') {
+            session.autoNext = autoNext;
+          }
+          if (autoNextDelaySeconds !== undefined) {
+            session.autoNextDelaySeconds = clampAutoNextDelay(autoNextDelaySeconds);
+          }
+        }
+        session.autoNext = Boolean(session.autoNext);
+        session.autoNextDelaySeconds = clampAutoNextDelay(session.autoNextDelaySeconds);
 
         const startUpdate: any = {
           state: 'QUESTION_ACTIVE',
           currentQuestionIndex: 0,
           questionActiveSince: session.questionActiveSince,
-          backgroundMusic: session.backgroundMusic
+          backgroundMusic: session.backgroundMusic,
+          autoNext: session.autoNext,
+          autoNextDelaySeconds: session.autoNextDelaySeconds
         };
         if (session.isJackpot && session.randomizedQuestions) {
           startUpdate.randomizedQuestions = session.randomizedQuestions;
@@ -528,8 +611,11 @@ export const setupGameSockets = (io: Server) => {
 
         const firstQuestion = questions[0];
 
-        // Broadcast to room that the game has started
-        io.to(`room:${gamePin}`).emit('game_started');
+        // Broadcast to room that the game has started (with locked progression config)
+        io.to(`room:${gamePin}`).emit('game_started', {
+          autoNext: session.autoNext,
+          autoNextDelaySeconds: session.autoNextDelaySeconds
+        });
 
         // Delay emitting the first question by 2000ms to allow client-side page routing to mount GameRoom
         setTimeout(() => {
@@ -559,7 +645,7 @@ export const setupGameSockets = (io: Server) => {
       }
     });
 
-    // 3. Host advances to next question
+    // 3. Host advances to next question (Manual mode only — locked out in Auto-Next mode)
     socket.on('host_next_question', async ({ gamePin }: { gamePin: string }) => {
       try {
         const session = await getActiveSession(gamePin, 'SCOREBOARD');
@@ -572,46 +658,11 @@ export const setupGameSockets = (io: Server) => {
           return socket.emit('error', { message: 'Only the host can advance the game' });
         }
 
-        const quiz = await Quiz.findById(session.quiz);
-        if (!quiz) return socket.emit('error', { message: 'Quiz not found' });
-        activeQuizzes[gamePin] = quiz;
-
-        const questions = getSessionQuestions(session, quiz);
-        const nextIndex = session.currentQuestionIndex + 1;
-
-        if (nextIndex >= questions.length) {
-          await finalizeGameSession(io, gamePin, session, questions);
-        } else {
-          // Next question exists
-          session.state = 'QUESTION_ACTIVE';
-          session.currentQuestionIndex = nextIndex;
-          session.questionActiveSince = new Date();
-
-          GameSession.findByIdAndUpdate(session._id, {
-            state: 'QUESTION_ACTIVE',
-            currentQuestionIndex: nextIndex,
-            questionActiveSince: session.questionActiveSince
-          }).catch(err => console.error('DB Update error:', err));
-
-          // Non-blocking — measured: with 100 players' accumulated answers
-          // in the payload, this single write was still adding a real and
-          // growing delay between questions once awaited, even though it
-          // only fires once per question rather than once per player.
-          syncSession(gamePin, session);
-
-          const nextQuestion = questions[nextIndex];
-
-          io.to(`room:${gamePin}`).emit('question_start', {
-            questionIndex: nextIndex,
-            questionText: nextQuestion.question,
-            options: nextQuestion.options,
-            timeLimit: nextQuestion.timeLimit,
-            totalQuestions: questions.length,
-            backgroundMusic: session.backgroundMusic || 'off'
-          });
-
-          startCountdown(io, gamePin, nextQuestion.timeLimit);
+        if (session.autoNext) {
+          return; // Locked in Auto-Next mode — server timer advances automatically
         }
+
+        await advanceToNextQuestion(io, gamePin);
       } catch (err: any) {
         emitSocketError(socket, err, 'host_next_question');
       }
@@ -1187,6 +1238,9 @@ export const setupGameSockets = (io: Server) => {
         activeQuestion: activeQuestionData,
         leaderboard: mappedLeaderboard,
         chatEnabled: session.chatEnabled !== false,
+        autoNext: Boolean(session.autoNext),
+        autoNextDelaySeconds: clampAutoNextDelay(session.autoNextDelaySeconds),
+        autoNextAt: session.state === 'SCOREBOARD' ? (autoNextDeadlines[gamePin] || null) : null,
         chatMessages: session.chatMessages || [],
         isJackpot: !!session.isJackpot,
         jackpot: session.isJackpot && session.jackpot
@@ -1625,13 +1679,83 @@ const endQuestion = async (io: Server, gamePin: string) => {
               isCorrect: p.answers.find((ans: any) => ans.questionIndex === session.currentQuestionIndex)?.isCorrect || false
             }));
 
+        const autoNextEnabled = Boolean(session.autoNext);
+        const autoNextDelay = clampAutoNextDelay(session.autoNextDelaySeconds);
+        let autoNextAt: number | null = null;
+
+        clearAutoNextTimer(gamePin);
+        if (autoNextEnabled) {
+          autoNextAt = Date.now() + autoNextDelay * 1000;
+          autoNextDeadlines[gamePin] = autoNextAt;
+          autoNextTimers[gamePin] = setTimeout(() => {
+            void advanceToNextQuestion(io, gamePin);
+          }, autoNextDelay * 1000);
+        }
+
         io.to(`room:${gamePin}`).emit('question_ended', {
           correctOption: currentQuestion.correctOption,
-          leaderboard: leaderboardPayload
+          leaderboard: leaderboardPayload,
+          autoNext: autoNextEnabled,
+          autoNextDelaySeconds: autoNextEnabled ? autoNextDelay : 0,
+          autoNextAt
         });
       }
     });
   } catch (err) {
     console.error('Error ending question:', err);
+  }
+};
+
+// Shared room-locked progression helper used by both manual host_next_question
+// and the server-authoritative Auto-Next timer.
+const advanceToNextQuestion = async (io: Server, gamePin: string) => {
+  clearAutoNextTimer(gamePin);
+  try {
+    await withRoomLock(gamePin, async () => {
+      const session = await getActiveSession(gamePin, 'SCOREBOARD');
+      if (!session || session.state !== 'SCOREBOARD') return;
+
+      let quiz = activeQuizzes[gamePin];
+      if (!quiz && !session.randomizedQuestions?.length) {
+        quiz = await Quiz.findById(session.quiz);
+        if (!quiz) return;
+        activeQuizzes[gamePin] = quiz;
+      }
+
+      const questions = getSessionQuestions(session, quiz);
+      const nextIndex = session.currentQuestionIndex + 1;
+
+      if (nextIndex >= questions.length) {
+        await finalizeGameSession(io, gamePin, session, questions);
+        return;
+      }
+
+      session.state = 'QUESTION_ACTIVE';
+      session.currentQuestionIndex = nextIndex;
+      session.questionActiveSince = new Date();
+
+      GameSession.findByIdAndUpdate(session._id, {
+        state: 'QUESTION_ACTIVE',
+        currentQuestionIndex: nextIndex,
+        questionActiveSince: session.questionActiveSince
+      }).catch(err => console.error('DB Update error:', err));
+
+      syncSession(gamePin, session);
+
+      const nextQuestion = questions[nextIndex];
+
+      io.to(`room:${gamePin}`).emit('question_start', {
+        questionIndex: nextIndex,
+        questionText: nextQuestion.question,
+        options: nextQuestion.options,
+        timeLimit: nextQuestion.timeLimit,
+        totalQuestions: questions.length,
+        backgroundMusic: session.backgroundMusic || 'off'
+      });
+
+      startCountdown(io, gamePin, nextQuestion.timeLimit);
+    });
+  } catch (err) {
+    console.error('Error advancing to next question:', err);
   }
 };
