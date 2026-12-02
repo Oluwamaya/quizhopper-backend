@@ -64,6 +64,20 @@ const clampAutoNextDelay = (val: unknown): number => {
   return Math.min(15, Math.max(3, Math.round(n)));
 };
 
+const computeOptionCounts = (players: any[], questionIndex: number, options: string[]): number[] => {
+  const counts = options.map(() => 0);
+  if (!Array.isArray(players) || !options.length) return counts;
+  for (const p of players) {
+    const ans = Array.isArray(p?.answers)
+      ? p.answers.find((a: any) => a.questionIndex === questionIndex)
+      : null;
+    if (!ans || typeof ans.selectedAnswer !== 'string') continue;
+    const idx = options.indexOf(ans.selectedAnswer);
+    if (idx !== -1) counts[idx]++;
+  }
+  return counts;
+};
+
 const scheduleLobbyUpdate = (io: Server | undefined | null, gamePin: string) => {
   if (!io) return;
   if (lobbyUpdateTimers[gamePin]) return;
@@ -1194,6 +1208,10 @@ export const setupGameSockets = (io: Server) => {
       const questions = getSessionQuestions(session, quiz);
       let activeQuestionData = null;
       let secondsRemaining = 0;
+      let answeredCount = 0;
+      let totalActivePlayers = (session.players || []).length;
+      let correctOption = '';
+      let optionCounts: number[] = [];
 
       if (session.state === 'QUESTION_ACTIVE' && questions.length > 0) {
         const currentQuestion = questions[session.currentQuestionIndex];
@@ -1207,6 +1225,24 @@ export const setupGameSockets = (io: Server) => {
             timeLimit: currentQuestion.timeLimit,
             totalQuestions: questions.length
           };
+          for (const p of session.players || []) {
+            if (Array.isArray(p.answers) && p.answers.some((ans: any) => ans.questionIndex === session.currentQuestionIndex)) {
+              answeredCount++;
+            }
+          }
+        }
+      } else if (session.state === 'SCOREBOARD' && questions.length > 0) {
+        const currentQuestion = questions[session.currentQuestionIndex];
+        if (currentQuestion) {
+          activeQuestionData = {
+            questionIndex: session.currentQuestionIndex,
+            questionText: currentQuestion.question,
+            options: currentQuestion.options,
+            timeLimit: currentQuestion.timeLimit,
+            totalQuestions: questions.length
+          };
+          correctOption = currentQuestion.correctOption || '';
+          optionCounts = computeOptionCounts(session.players || [], session.currentQuestionIndex, currentQuestion.options || []);
         }
       }
 
@@ -1238,6 +1274,10 @@ export const setupGameSockets = (io: Server) => {
         lobbyMusic: session.lobbyMusic || 'off',
         players: session.players.map((p: any) => ({ nickname: p.nickname, avatar: p.avatar, mutedInChat: !!p.mutedInChat })),
         activeQuestion: activeQuestionData,
+        answeredCount,
+        totalActivePlayers,
+        correctOption,
+        optionCounts,
         leaderboard: mappedLeaderboard,
         chatEnabled: session.chatEnabled !== false,
         autoNext: Boolean(session.autoNext),
@@ -1486,7 +1526,15 @@ export const setupGameSockets = (io: Server) => {
 
           const allAnswered = answeredCount >= joinedPlayersCount && joinedPlayersCount > 0;
 
-          return { status: 'ok' as const, isCorrect, scoreAwarded, totalScore: player.score, allAnswered };
+          return {
+            status: 'ok' as const,
+            isCorrect,
+            scoreAwarded,
+            totalScore: player.score,
+            allAnswered,
+            answeredCount,
+            totalPlayers: joinedPlayersCount || session.players.length
+          };
         });
 
         if (result.status === 'error') {
@@ -1494,6 +1542,10 @@ export const setupGameSockets = (io: Server) => {
         }
 
         socket.emit('answer_received', { isCorrect: result.isCorrect, scoreAwarded: result.scoreAwarded, totalScore: result.totalScore });
+        io.to(`room:${gamePin}`).emit('answer_count_update', {
+          answeredCount: result.answeredCount,
+          totalPlayers: result.totalPlayers
+        });
 
         if (result.allAnswered) {
           console.log(`All players in room:${gamePin} answered. Ending question early.`);
@@ -1716,8 +1768,16 @@ const endQuestion = async (io: Server, gamePin: string) => {
           }, autoNextDelay * 1000);
         }
 
+        const optionCounts = computeOptionCounts(
+          session.players || [],
+          session.currentQuestionIndex,
+          currentQuestion.options || []
+        );
+
         io.to(`room:${gamePin}`).emit('question_ended', {
           correctOption: currentQuestion.correctOption,
+          options: currentQuestion.options || [],
+          optionCounts,
           leaderboard: leaderboardPayload,
           autoNext: autoNextEnabled,
           autoNextDelaySeconds: autoNextEnabled ? autoNextDelay : 0,
