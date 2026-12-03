@@ -7,7 +7,6 @@ import { env } from '../config/env';
 import { getCache, acquireOnce } from '../services/redisService';
 import { emitAdminTransaction, emitWalletUpdate } from '../utils/adminEvents';
 import { sendServerError, getSafeErrorMessage } from '../middlewares/errorHandler';
-import { finalizeWithdrawalSuccess, refundFailedWithdrawal } from '../services/withdrawalService';
 
 const PAYSTACK_SECRET_KEY = env.PAYSTACK_SECRET_KEY;
 const PAYSTACK_PUBLIC_KEY = env.PAYSTACK_PUBLIC_KEY;
@@ -172,9 +171,8 @@ export const verifyPaystackDeposit = async (req: AuthRequest, res: Response) => 
     // duplicate-credit race is rejected here at the database layer even if
     // the idempotency guard above were ever bypassed (e.g. a Redis outage).
     // Only credit the balance once the ledger write succeeds.
-    let txnDoc: any;
     try {
-      txnDoc = await WalletTransaction.create({
+      const txn = await WalletTransaction.create({
         user: userId,
         type: 'deposit',
         amountMoney: verifiedAmountNaira,
@@ -183,6 +181,7 @@ export const verifyPaystackDeposit = async (req: AuthRequest, res: Response) => 
         reference,
         status: 'completed'
       });
+      emitAdminTransaction(req.app.get('socketio'), txn);
     } catch (err: any) {
       if (err.code === 11000) {
         const user = await User.findById(userId);
@@ -199,14 +198,6 @@ export const verifyPaystackDeposit = async (req: AuthRequest, res: Response) => 
     }
 
     const updatedUser = await User.findByIdAndUpdate(userId, { $inc: { balance: verifiedAmountNaira } }, { new: true });
-    if (updatedUser && txnDoc) {
-      const balanceAfter = updatedUser.balance;
-      const balanceBefore = Math.max(0, balanceAfter - verifiedAmountNaira);
-      txnDoc.balanceBefore = balanceBefore;
-      txnDoc.balanceAfter = balanceAfter;
-      await txnDoc.save().catch(() => {});
-      emitAdminTransaction(req.app.get('socketio'), txnDoc);
-    }
     emitWalletUpdate(req.app.get('socketio'), userId, { coins: updatedUser?.coins, balance: updatedUser?.balance });
 
     return res.status(200).json({
@@ -278,36 +269,16 @@ export const handlePaystackWebhook = async (req: Request, res: Response) => {
             reference: ref,
             status: 'completed'
           });
-          const webhookUser = await User.findByIdAndUpdate(userId, { $inc: { balance: amountNaira } }, { new: true });
-          if (webhookUser) {
-            txn.balanceAfter = webhookUser.balance;
-            txn.balanceBefore = Math.max(0, webhookUser.balance - amountNaira);
-            await txn.save().catch(() => {});
-          }
           emitAdminTransaction(req.app.get('socketio'), txn);
+          const webhookUser = await User.findByIdAndUpdate(userId, { $inc: { balance: amountNaira } }, { new: true });
+          // The user's own client has no HTTP response to read this from —
+          // Paystack called this webhook directly, not them — so this push
+          // is the only way their wallet updates without them refreshing.
           emitWalletUpdate(req.app.get('socketio'), userId, { coins: webhookUser?.coins, balance: webhookUser?.balance });
           console.log(`WEBHOOK SUCCESS: ₦ ${amountNaira} credited to user ${userId}`);
         } catch (err: any) {
           if (err.code !== 11000) throw err; // duplicate reference — already credited, ignore
         }
-      }
-    } else if (event && event.event === 'transfer.success') {
-      const ref = event.data?.reference;
-      const transferCode = event.data?.transfer_code;
-      if (ref && typeof ref === 'string') {
-        await finalizeWithdrawalSuccess(req.app.get('socketio'), ref, transferCode);
-        console.log(`WEBHOOK TRANSFER SUCCESS: ${ref}`);
-      }
-    } else if (event && (event.event === 'transfer.failed' || event.event === 'transfer.reversed')) {
-      const ref = event.data?.reference;
-      const reason =
-        event.data?.failures ||
-        event.data?.reason ||
-        (event.event === 'transfer.reversed' ? 'Bank transfer reversed by recipient bank' : 'Bank transfer failed');
-      if (ref && typeof ref === 'string') {
-        const finalStatus = event.event === 'transfer.reversed' ? 'reversed' : 'failed';
-        await refundFailedWithdrawal(req.app.get('socketio'), ref, String(reason), finalStatus);
-        console.log(`WEBHOOK TRANSFER ${finalStatus.toUpperCase()} & REFUNDED: ${ref}`);
       }
     }
 

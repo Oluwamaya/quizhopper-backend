@@ -443,7 +443,7 @@ export const sendJackpotWinnerEmail = async (params: {
   totalAnswerTimeMs: number;
 }) => {
   const timeSec = ((params.totalAnswerTimeMs || 0) / 1000).toFixed(2);
-  const walletUrl = `${getPublicAppUrl()}/host/wallet`;
+  const dashboardUrl = `${getPublicAppUrl()}/host/dashboard`;
 
   const bodyHtml = `
     <p style="margin:0 0 14px;">Congratulations, <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>! 🏆</p>
@@ -456,9 +456,9 @@ export const sendJackpotWinnerEmail = async (params: {
       { label: 'Final Score', value: `${params.score.toLocaleString()} pts` },
       { label: 'Total Answer Time', value: `${timeSec}s` }
     ])}
-    ${renderButton(walletUrl, 'Open Wallet & Ledger', 'emerald')}
+    ${renderButton(dashboardUrl, 'Open Quiz Hopper Dashboard', 'emerald')}
     <p style="margin:0;font-size:13px;color:#64748b;">
-      Check your Quiz Hopper Wallet anytime to view your winnings and withdraw straight to your Nigerian bank account.
+      Keep an eye on your email and phone — our Quiz Hopper Admin team will reach out shortly using your profile contact details for payout.
     </p>`;
 
   return sendEmail({
@@ -482,7 +482,7 @@ export const sendJackpotRefundEmail = async (params: {
   coinsRefunded: number;
   reason: string;
 }) => {
-  const walletUrl = `${getPublicAppUrl()}/host/wallet`;
+  const dashboardUrl = `${getPublicAppUrl()}/host/dashboard`;
 
   const bodyHtml = `
     <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
@@ -493,7 +493,7 @@ export const sendJackpotRefundEmail = async (params: {
       { label: 'Amount Refunded', value: `+${params.coinsRefunded} Coins`, highlight: 'emerald' },
       { label: 'Reason', value: params.reason }
     ])}
-    ${renderButton(walletUrl, 'View Wallet & Ledger', 'indigo')}
+    ${renderButton(dashboardUrl, 'View Dashboard & Coins', 'indigo')}
     <p style="margin:0;font-size:13px;color:#64748b;">
       Your updated coin balance is already live on your dashboard. Reply directly to this email if you need any help.
     </p>`;
@@ -531,7 +531,7 @@ export const sendJackpotEntryEmail = async (params: {
     ])}
     ${renderButton(dashboardUrl, 'Open Quiz Hopper Dashboard', 'indigo')}
     <p style="margin:0;font-size:13px;color:#64748b;">
-      Good luck! Remember: if the room is ever cancelled or does not start, your entry coins are refunded automatically. Winners have their cash prizes credited straight to their in-app wallet.
+      Good luck! Remember: if the room is ever cancelled or does not start, your entry coins are refunded automatically.
     </p>`;
 
   return sendEmail({
@@ -600,17 +600,16 @@ export const sendJackpotEventAnnouncementEmail = async (params: {
   const bodyHtml = `
     <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>, 🏆</p>
     <p style="margin:0 0 18px;">A new <strong style="color:#0f172a;">Quiz Hopper Jackpot Event</strong> is open — reserve your seat before spots fill up!</p>
-    ${renderHeroCallout('Escrow-Verified Prize Pool', params.prizeLabel, 'amber', params.roomTitle)}
+    ${renderHeroCallout('Jackpot Prize Pool', params.prizeLabel, 'amber', params.roomTitle)}
     ${renderDetailsTable([
       { label: 'Event Title', value: params.roomTitle },
       { label: 'Event Date & Time', value: scheduleText, highlight: 'indigo' },
       { label: 'Entry Fee', value: params.entryCostCoins === 0 ? 'FREE' : `${params.entryCostCoins} Coins` },
-      { label: 'Max Seats', value: `${params.playerLimit} Players` },
-      { label: 'Payout Method', value: 'Instant In-App Wallet Credit', highlight: 'emerald' }
+      { label: 'Max Seats', value: `${params.playerLimit} Players` }
     ])}
     ${renderButton(params.joinUrl, 'Reserve Your Seat Now', 'indigo')}
     <p style="margin:0;font-size:13px;color:#64748b;">
-      Prizes are locked in escrow and credited directly to winners’ wallets as soon as the final question ends — withdraw straight to your Nigerian bank account anytime.
+      Make sure your phone number is saved on your Quiz Hopper profile before joining so our team can reach you if you finish among the top winners.
     </p>`;
 
   return sendEmail({

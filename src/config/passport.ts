@@ -133,8 +133,6 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
             isPremium: false,
             balance: 0,
             coins: config.signupCoinGift,
-            paidCoins: 0,
-            bonusCoins: config.signupCoinGift,
             salesCount: 0
           });
 

@@ -35,17 +35,6 @@ export const connectDB = async (): Promise<void> => {
       },
       { $set: { isJackpot: true } }
     );
-
-    // Idempotent backfill: existing users with coins before paidCoins/bonusCoins
-    // tracking was introduced keep their existing coins as paidCoins so nothing breaks.
-    await User.updateMany(
-      {
-        coins: { $gt: 0 },
-        $or: [{ paidCoins: { $exists: false } }, { paidCoins: 0 }],
-        $and: [{ $or: [{ bonusCoins: { $exists: false } }, { bonusCoins: 0 }] }]
-      },
-      [{ $set: { paidCoins: '$coins', bonusCoins: 0 } }] as any
-    );
   } catch (error) {
     console.error('MongoDB connection error:', error);
     process.exit(1);

@@ -27,7 +27,6 @@ import gameRoutes from './routes/gameRoutes';
 import adminRoutes from './routes/adminRoutes';
 import supportRoutes from './routes/supportRoutes';
 import paystackRoutes from './routes/paystackRoutes';
-import walletRoutes from './routes/walletRoutes';
 import jackpotRoutes from './routes/jackpotRoutes';
 import { getPublicPlatformConfig } from './controllers/adminController';
 
@@ -170,7 +169,6 @@ app.use('/api/games', gameRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/support', supportRoutes);
 app.use('/api/wallet/paystack', paystackRoutes);
-app.use('/api/wallet', walletRoutes);
 app.use('/api/jackpot', jackpotRoutes);
 
 // Health check endpoint
