@@ -48,7 +48,10 @@ const autoNextTimers: { [gamePin: string]: NodeJS.Timeout } = {};
 const autoNextDeadlines: { [gamePin: string]: number } = {};
 const getReadyTimers: { [gamePin: string]: NodeJS.Timeout } = {};
 const getReadyDeadlines: { [gamePin: string]: number } = {};
+const answerReviewDeadlines: { [gamePin: string]: number } = {};
+const finalPodiumTimers: { [gamePin: string]: NodeJS.Timeout } = {};
 const GET_READY_SECONDS = 3;
+const ANSWER_REVIEW_SECONDS = 5;
 const LOBBY_UPDATE_COALESCE_MS = 250;
 
 const clearAutoNextTimer = (gamePin: string) => {
@@ -65,6 +68,14 @@ const clearGetReadyTimer = (gamePin: string) => {
     delete getReadyTimers[gamePin];
   }
   delete getReadyDeadlines[gamePin];
+};
+
+const clearAnswerReviewState = (gamePin: string) => {
+  if (finalPodiumTimers[gamePin]) {
+    clearTimeout(finalPodiumTimers[gamePin]);
+    delete finalPodiumTimers[gamePin];
+  }
+  delete answerReviewDeadlines[gamePin];
 };
 
 const clampAutoNextDelay = (val: unknown): number => {
@@ -181,6 +192,7 @@ export const clearRoomMemory = (gamePin: string) => {
   }
   clearAutoNextTimer(gamePin);
   clearGetReadyTimer(gamePin);
+  clearAnswerReviewState(gamePin);
 };
 
 // Registers a newly created room (e.g. from the HTTP Jackpot controller) into
@@ -663,6 +675,11 @@ export const setupGameSockets = (io: Server) => {
 
         if (session.autoNext) {
           return; // Locked in Auto-Next mode — server timer advances automatically
+        }
+
+        // Wait until the 5-second Answer Review phase finishes before allowing manual Next
+        if (finalPodiumTimers[gamePin] || (answerReviewDeadlines[gamePin] && Date.now() < answerReviewDeadlines[gamePin])) {
+          return;
         }
 
         await advanceToNextQuestion(io, gamePin);
@@ -1270,6 +1287,8 @@ export const setupGameSockets = (io: Server) => {
         autoNext: Boolean(session.autoNext),
         autoNextDelaySeconds: clampAutoNextDelay(session.autoNextDelaySeconds),
         autoNextAt: session.state === 'SCOREBOARD' ? (autoNextDeadlines[gamePin] || null) : null,
+        reviewEndsAt: session.state === 'SCOREBOARD' ? (answerReviewDeadlines[gamePin] || null) : null,
+        isFinalQuestion: session.state === 'SCOREBOARD' && questions.length > 0 && session.currentQuestionIndex + 1 >= questions.length,
         countdownEndsAt: session.state === 'GET_READY' ? (getReadyDeadlines[gamePin] || null) : null,
         chatMessages: session.chatMessages || [],
         isJackpot: !!session.isJackpot,
@@ -1693,58 +1712,91 @@ const endQuestion = async (io: Server, gamePin: string) => {
 
       const isLastQuestion = (session.currentQuestionIndex + 1 >= questions.length);
 
+      session.state = 'SCOREBOARD';
+      GameSession.findByIdAndUpdate(session._id, { state: 'SCOREBOARD' }).catch(err => console.error('DB Update error:', err));
+      syncSession(gamePin, session);
+
+      const leaderboardPayload = session.isJackpot
+        ? rankJackpotPlayers(session.players, questions).map((entry, idx) => ({
+            rank: idx + 1,
+            nickname: entry.player.nickname,
+            avatar: entry.player.avatar,
+            score: entry.score,
+            totalAnswerTimeMs: entry.totalAnswerTimeMs,
+            isCorrect: entry.player.answers.find((ans: any) => ans.questionIndex === session.currentQuestionIndex)?.isCorrect || false
+          }))
+        : [...session.players].sort((a, b) => b.score - a.score).map((p: any, idx) => ({
+            rank: idx + 1,
+            nickname: p.nickname,
+            avatar: p.avatar,
+            score: p.score,
+            isCorrect: p.answers.find((ans: any) => ans.questionIndex === session.currentQuestionIndex)?.isCorrect || false
+          }));
+
+      const optionCounts = computeOptionCounts(
+        session.players || [],
+        session.currentQuestionIndex,
+        currentQuestion.options || []
+      );
+
+      clearAutoNextTimer(gamePin);
+      clearAnswerReviewState(gamePin);
+
+      // Show the Answer Review cleanly for 5 seconds on both host and player
+      // screens before revealing the Leaderboard (or Final Podium on the last question).
+      const reviewEndsAt = Date.now() + ANSWER_REVIEW_SECONDS * 1000;
+      answerReviewDeadlines[gamePin] = reviewEndsAt;
+
       if (isLastQuestion) {
-        await finalizeGameSession(io, gamePin, session, questions);
-      } else {
-        session.state = 'SCOREBOARD';
-
-        // Update DB in background
-        GameSession.findByIdAndUpdate(session._id, { state: 'SCOREBOARD' }).catch(err => console.error('DB Update error:', err));
-
-        // Update cache
-        syncSession(gamePin, session);
-
-        const leaderboardPayload = session.isJackpot
-          ? rankJackpotPlayers(session.players, questions).map((entry, idx) => ({
-              rank: idx + 1,
-              nickname: entry.player.nickname,
-              avatar: entry.player.avatar,
-              score: entry.score,
-              totalAnswerTimeMs: entry.totalAnswerTimeMs,
-              isCorrect: entry.player.answers.find((ans: any) => ans.questionIndex === session.currentQuestionIndex)?.isCorrect || false
-            }))
-          : [...session.players].sort((a, b) => b.score - a.score).map((p: any, idx) => ({
-              rank: idx + 1,
-              nickname: p.nickname,
-              avatar: p.avatar,
-              score: p.score,
-              isCorrect: p.answers.find((ans: any) => ans.questionIndex === session.currentQuestionIndex)?.isCorrect || false
-            }));
-
-        const autoNextEnabled = Boolean(session.autoNext);
-        const autoNextDelay = clampAutoNextDelay(session.autoNextDelaySeconds);
-        let autoNextAt: number | null = null;
-
-        clearAutoNextTimer(gamePin);
-        if (autoNextEnabled) {
-          autoNextAt = Date.now() + autoNextDelay * 1000;
-          autoNextDeadlines[gamePin] = autoNextAt;
-          autoNextTimers[gamePin] = setTimeout(() => {
-            void advanceToNextQuestion(io, gamePin);
-          }, autoNextDelay * 1000);
-        }
-
-        const optionCounts = computeOptionCounts(
-          session.players || [],
-          session.currentQuestionIndex,
-          currentQuestion.options || []
-        );
+        finalPodiumTimers[gamePin] = setTimeout(() => {
+          delete finalPodiumTimers[gamePin];
+          delete answerReviewDeadlines[gamePin];
+          void withRoomLock(gamePin, async () => {
+            const liveSession = await getActiveSession(gamePin);
+            if (!liveSession || liveSession.state !== 'SCOREBOARD') return;
+            let liveQuiz = activeQuizzes[gamePin];
+            if (!liveQuiz && !liveSession.randomizedQuestions?.length) {
+              liveQuiz = await Quiz.findById(liveSession.quiz);
+              if (liveQuiz) activeQuizzes[gamePin] = liveQuiz;
+            }
+            const liveQuestions = getSessionQuestions(liveSession, liveQuiz);
+            await finalizeGameSession(io, gamePin, liveSession, liveQuestions);
+          }).catch((err) => console.error('Final podium transition error:', err));
+        }, ANSWER_REVIEW_SECONDS * 1000);
 
         io.to(`room:${gamePin}`).emit('question_ended', {
           correctOption: currentQuestion.correctOption,
           options: currentQuestion.options || [],
           optionCounts,
           leaderboard: leaderboardPayload,
+          reviewEndsAt,
+          isFinalQuestion: true,
+          autoNext: false,
+          autoNextDelaySeconds: 0,
+          autoNextAt: null
+        });
+      } else {
+        const autoNextEnabled = Boolean(session.autoNext);
+        const autoNextDelay = clampAutoNextDelay(session.autoNextDelaySeconds);
+        let autoNextAt: number | null = null;
+
+        if (autoNextEnabled) {
+          // Auto-Next delay starts AFTER the 5-second Answer Review finishes
+          // so players always see both the Answer Review and the Leaderboard.
+          autoNextAt = reviewEndsAt + autoNextDelay * 1000;
+          autoNextDeadlines[gamePin] = autoNextAt;
+          autoNextTimers[gamePin] = setTimeout(() => {
+            void advanceToNextQuestion(io, gamePin);
+          }, (ANSWER_REVIEW_SECONDS + autoNextDelay) * 1000);
+        }
+
+        io.to(`room:${gamePin}`).emit('question_ended', {
+          correctOption: currentQuestion.correctOption,
+          options: currentQuestion.options || [],
+          optionCounts,
+          leaderboard: leaderboardPayload,
+          reviewEndsAt,
+          isFinalQuestion: false,
           autoNext: autoNextEnabled,
           autoNextDelaySeconds: autoNextEnabled ? autoNextDelay : 0,
           autoNextAt
@@ -1768,6 +1820,7 @@ const launchQuestionWithCountdown = (
 ) => {
   clearAutoNextTimer(gamePin);
   clearGetReadyTimer(gamePin);
+  clearAnswerReviewState(gamePin);
   if (activeTimers[gamePin]) {
     clearTimeout(activeTimers[gamePin]);
     delete activeTimers[gamePin];
