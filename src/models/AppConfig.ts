@@ -8,6 +8,12 @@ export interface IAppConfig extends Document {
   quizPriceCoins: number; // default price of marketplace quizzes in coins (e.g. 5)
   signupCoinGift: number; // coins automatically granted to every new user on signup (e.g. 10)
   aiGenerationCoinCost: number; // coins charged per AI quiz generation (e.g. 5)
+  withdrawalFeePercent: number; // system withdrawal fee percentage (e.g. 15)
+  minWithdrawalNaira: number; // minimum withdrawal amount in Naira (e.g. 1000)
+  maxWithdrawalNaira: number; // max single withdrawal amount in Naira (e.g. 100000)
+  dailyWithdrawalLimitNaira: number; // max total withdrawal per user per 24h (e.g. 250000)
+  creatorRevenueSharePercent: number; // % of paid-coin entry value credited to Creator on finish (e.g. 70)
+  creatorFreeGiveawayFeePercent: number; // % platform fee on 0-coin Creator prize rooms (e.g. 5)
   updatedAt: Date;
 }
 
@@ -19,6 +25,12 @@ const AppConfigSchema = new Schema<IAppConfig>({
   quizPriceCoins: { type: Number, default: 5 },
   signupCoinGift: { type: Number, default: 10 },
   aiGenerationCoinCost: { type: Number, default: 5 },
+  withdrawalFeePercent: { type: Number, default: 15 },
+  minWithdrawalNaira: { type: Number, default: 1000 },
+  maxWithdrawalNaira: { type: Number, default: 100000 },
+  dailyWithdrawalLimitNaira: { type: Number, default: 250000 },
+  creatorRevenueSharePercent: { type: Number, default: 70 },
+  creatorFreeGiveawayFeePercent: { type: Number, default: 5 },
   updatedAt: { type: Date, default: Date.now }
 });
 

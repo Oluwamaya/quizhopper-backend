@@ -7,6 +7,7 @@ import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { sendServerError } from '../middlewares/errorHandler';
+import { deductUserCoinsAtomic } from '../utils/coinHelpers';
 import { generateQuizQuestions, isAiGenerationConfigured, QuizDifficulty } from '../services/aiQuizService';
 import {
   buildRandomizedQuestions,
@@ -267,18 +268,16 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       throw err;
     }
 
-    // Step 3: Atomically deduct coins from User wallet
+    // Step 3: Atomically deduct coins from User wallet (both paid and bonus coins allowed)
     let remainingCoins = user.coins;
+    let remainingPaidCoins = user.paidCoins ?? 0;
+    let remainingBonusCoins = user.bonusCoins ?? 0;
     const io = req.app.get('socketio');
 
     if (entryCost > 0) {
-      const deductedUser = await User.findOneAndUpdate(
-        { _id: user._id, coins: { $gte: entryCost } },
-        { $inc: { coins: -entryCost } },
-        { new: true }
-      );
+      const deducted = await deductUserCoinsAtomic(String(user._id), entryCost, { paidOnly: false });
 
-      if (!deductedUser) {
+      if (!deducted) {
         // Roll back seat & entry atomically
         await JackpotEntry.deleteOne({ _id: entry._id });
         await GameSession.updateOne(
@@ -293,7 +292,19 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
         });
       }
 
-      remainingCoins = deductedUser.coins;
+      remainingCoins = deducted.coins;
+      remainingPaidCoins = deducted.paidCoins;
+      remainingBonusCoins = deducted.bonusCoins;
+
+      await JackpotEntry.updateOne(
+        { _id: entry._id },
+        {
+          $set: {
+            paidCoinsUsed: deducted.paidCoinsUsed,
+            bonusCoinsUsed: deducted.bonusCoinsUsed
+          }
+        }
+      );
 
       // Step 4: Record WalletTransaction with deterministic unique reference
       try {
@@ -304,7 +315,13 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
           coinsChange: -entryCost,
           description: `Joined Jackpot Room "${session.jackpot.title}" (${session.jackpot.prizeLabel})`,
           reference: `jackpot_entry:${session._id}:${user._id}`,
-          status: 'completed'
+          status: 'completed',
+          metadata: {
+            sessionId: String(session._id),
+            roomCategory: 'jackpot',
+            paidCoinsUsed: deducted.paidCoinsUsed,
+            bonusCoinsUsed: deducted.bonusCoinsUsed
+          }
         });
         emitAdminTransaction(io, txn);
       } catch (txnErr: any) {
@@ -313,7 +330,11 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
         }
       }
 
-      emitWalletUpdate(io, String(user._id), { coins: remainingCoins });
+      emitWalletUpdate(io, String(user._id), {
+        coins: remainingCoins,
+        paidCoins: remainingPaidCoins,
+        bonusCoins: remainingBonusCoins
+      });
     }
 
     if (user.email) {
@@ -364,10 +385,15 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       players: playersList,
       chatEnabled: session.chatEnabled !== false,
       remainingCoins,
+      remainingPaidCoins,
+      remainingBonusCoins,
       jackpot: {
         id: String(session._id),
         title: session.jackpot.title,
         prizeLabel: session.jackpot.prizeLabel,
+        winnerCount: session.jackpot.winnerCount || 1,
+        prizeBreakdown: session.jackpot.prizeBreakdown || [],
+        prizePoolEscrowNaira: session.jackpot.prizePoolEscrowNaira || 0,
         entryCostCoins: entryCost,
         playerLimit: session.playerLimit
       }
@@ -451,41 +477,53 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       return res.status(400).json({ success: false, message: `Title is required and must be under ${MAX_TITLE_LENGTH} characters` });
     }
 
-    // Optional selectable winner count (1..5, default 5) + optional per-rank Naira breakdown
-    // (purely informational for players & flyers on main; prizes are paid outside the app by admin).
-    const parsedWinnerCount = winnerCount !== undefined ? Number(winnerCount) : 5;
+    // Validate winnerCount (1..5) and per-rank Naira prize breakdown (locked upfront in escrow)
+    const parsedWinnerCount = winnerCount !== undefined
+      ? Number(winnerCount)
+      : (Array.isArray(prizeBreakdown) ? prizeBreakdown.length : 0);
     if (!Number.isInteger(parsedWinnerCount) || parsedWinnerCount < 1 || parsedWinnerCount > 5) {
-      return res.status(400).json({ success: false, message: 'Number of winners must be between 1 and 5' });
+      return res.status(400).json({ success: false, message: 'Number of winners must be between 1 and 5.' });
+    }
+
+    if (!Array.isArray(prizeBreakdown) || prizeBreakdown.length !== parsedWinnerCount) {
+      return res.status(400).json({
+        success: false,
+        message: `Please specify the Naira prize amount for all ${parsedWinnerCount} winner position(s).`
+      });
     }
 
     const cleanBreakdown: Array<{ rank: number; amountNaira: number }> = [];
-    if (Array.isArray(prizeBreakdown) && prizeBreakdown.length > 0) {
-      const slice = prizeBreakdown.slice(0, parsedWinnerCount);
-      for (let i = 0; i < slice.length; i++) {
-        const amt = Math.round(Number(slice[i]?.amountNaira || 0));
-        if (Number.isFinite(amt) && amt > 0 && amt <= 25_000_000) {
-          cleanBreakdown.push({ rank: i + 1, amountNaira: amt });
-        }
+    for (let i = 0; i < parsedWinnerCount; i++) {
+      const item = prizeBreakdown[i];
+      const amt = Math.round(Number(item?.amountNaira));
+      if (!Number.isFinite(amt) || amt < 100 || amt > 10_000_000) {
+        return res.status(400).json({
+          success: false,
+          message: `Prize amount for #${i + 1} winner must be at least ₦100 and at most ₦10,000,000.`
+        });
       }
+      cleanBreakdown.push({ rank: i + 1, amountNaira: amt });
     }
 
-    const breakdownTotalNaira = cleanBreakdown.reduce((sum, b) => sum + b.amountNaira, 0);
+    const prizePoolEscrowNaira = cleanBreakdown.reduce((sum, item) => sum + item.amountNaira, 0);
+    if (prizePoolEscrowNaira < 500 || prizePoolEscrowNaira > 25_000_000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Total cash prize pool must be between ₦500 and ₦25,000,000.'
+      });
+    }
+
     const rawPrizeLabel = typeof prizeLabel === 'string' ? prizeLabel.trim().slice(0, MAX_PRIZE_LABEL_LENGTH) : '';
     const strippedNumeric = rawPrizeLabel.replace(/[₦$,\s]/g, '');
     const isMismatchedNumericLabel =
-      breakdownTotalNaira > 0 &&
       Boolean(strippedNumeric) &&
       /^\d+(\.\d+)?$/.test(strippedNumeric) &&
-      Math.round(Number(strippedNumeric)) !== breakdownTotalNaira;
+      Math.round(Number(strippedNumeric)) !== prizePoolEscrowNaira;
 
     const resolvedPrizeLabel =
-      (!rawPrizeLabel || isMismatchedNumericLabel) && breakdownTotalNaira > 0
-        ? `₦${breakdownTotalNaira.toLocaleString('en-NG')} Cash Prize`
+      (!rawPrizeLabel || isMismatchedNumericLabel)
+        ? `₦${prizePoolEscrowNaira.toLocaleString('en-NG')} Cash Prize`
         : rawPrizeLabel;
-
-    if (!resolvedPrizeLabel) {
-      return res.status(400).json({ success: false, message: `Jackpot prize label/amount is required and must be under ${MAX_PRIZE_LABEL_LENGTH} characters` });
-    }
 
     const parsedLimit = Number(playerLimit);
     if (!Number.isInteger(parsedLimit) || parsedLimit < 2 || parsedLimit > 1000) {
@@ -530,6 +568,26 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       return res.status(403).json({ success: false, message: 'Admin privileges required' });
     }
 
+    // Atomically lock prizePoolEscrowNaira from admin's Naira wallet BEFORE creating the room
+    const prevHost = await User.findOneAndUpdate(
+      { _id: adminId, balance: { $gte: prizePoolEscrowNaira } },
+      { $inc: { balance: -prizePoolEscrowNaira } },
+      { new: false }
+    );
+
+    if (!prevHost) {
+      const freshHost = await User.findById(adminId).select('balance');
+      const currentBal = Number(freshHost?.balance || 0);
+      return res.status(400).json({
+        success: false,
+        code: 'INSUFFICIENT_WALLET_BALANCE',
+        message: `Insufficient Naira wallet balance. You need ₦${prizePoolEscrowNaira.toLocaleString('en-NG')} locked in escrow, but your wallet balance is ₦${currentBal.toLocaleString('en-NG')}. Please fund your wallet first.`
+      });
+    }
+
+    const hostBalanceBefore = Number(prevHost.balance || 0);
+    const hostBalanceFinal = hostBalanceBefore - prizePoolEscrowNaira;
+
     const cleanQuestions = questions.map((q: any) => ({
       question: q.question.trim(),
       options: q.options.map((o: string) => o.trim()),
@@ -537,52 +595,96 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
       timeLimit: q.timeLimit !== undefined ? Math.floor(Number(q.timeLimit)) : parsedTimer
     }));
 
-    // Persist backing Quiz document (unpublished, owned by admin) so existing
-    // GameSession.quiz population and host history work seamlessly.
-    const quiz = await Quiz.create({
-      title: title.trim(),
-      description: `Jackpot Room — Prize: ${resolvedPrizeLabel}`,
-      creator: adminId,
-      questions: cleanQuestions,
-      isDefault: false,
-      isJackpot: true
-    });
+    let quiz: any;
+    let session: any;
+    let gamePin: string;
+    let randomizedQuestions: any[];
 
-    const gamePin = await generateUniqueGamePin();
-    const randomizedQuestions = buildRandomizedQuestions(cleanQuestions, parsedTimer);
-
-    const session = await GameSession.create({
-      gamePin,
-      host: adminId,
-      quiz: quiz._id,
-      state: 'LOBBY',
-      currentQuestionIndex: 0,
-      backgroundMusic: 'off',
-      playerLimit: parsedLimit,
-      chatEnabled: true,
-      autoNext: parsedAutoNext,
-      autoNextDelaySeconds: parsedAutoNextDelay,
-      players: [],
-      isJackpot: true,
-      jackpot: {
+    try {
+      // Persist backing Quiz document (unpublished, owned by admin) so existing
+      // GameSession.quiz population and host history work seamlessly.
+      quiz = await Quiz.create({
         title: title.trim(),
-        prizeLabel: resolvedPrizeLabel,
-        winnerCount: parsedWinnerCount,
-        ...(cleanBreakdown.length > 0 ? { prizeBreakdown: cleanBreakdown } : {}),
-        entryCostCoins: parsedEntryCost,
-        paidSeatsCount: 0,
-        defaultTimeLimit: parsedTimer,
-        ...(parsedScheduledAt ? { scheduledAt: parsedScheduledAt } : {}),
-        winners: []
-      },
-      randomizedQuestions
-    });
+        description: `Jackpot Room — Prize: ${resolvedPrizeLabel}`,
+        creator: adminId,
+        questions: cleanQuestions,
+        isDefault: false,
+        isJackpot: true
+      });
+
+      gamePin = await generateUniqueGamePin();
+      randomizedQuestions = buildRandomizedQuestions(cleanQuestions, parsedTimer);
+
+      session = await GameSession.create({
+        gamePin,
+        host: adminId,
+        quiz: quiz._id,
+        state: 'LOBBY',
+        currentQuestionIndex: 0,
+        backgroundMusic: 'off',
+        playerLimit: parsedLimit,
+        chatEnabled: true,
+        autoNext: parsedAutoNext,
+        autoNextDelaySeconds: parsedAutoNextDelay,
+        players: [],
+        isJackpot: true,
+        jackpot: {
+          title: title.trim(),
+          prizeLabel: resolvedPrizeLabel,
+          roomCategory: 'jackpot',
+          winnerCount: parsedWinnerCount,
+          prizeBreakdown: cleanBreakdown,
+          prizePoolEscrowNaira,
+          platformFeeEscrowNaira: 0,
+          escrowStatus: 'locked',
+          entryCostCoins: parsedEntryCost,
+          paidSeatsCount: 0,
+          defaultTimeLimit: parsedTimer,
+          ...(parsedScheduledAt ? { scheduledAt: parsedScheduledAt } : {}),
+          winners: []
+        },
+        randomizedQuestions
+      });
+    } catch (creationErr) {
+      // Atomic rollback of host escrow debit if room creation fails
+      await User.findByIdAndUpdate(adminId, { $inc: { balance: prizePoolEscrowNaira } }).catch((rbErr) => {
+        console.error('[EscrowRollback] Failed to rollback host balance:', rbErr);
+      });
+      throw creationErr;
+    }
+
+    const io = req.app.get('socketio');
+
+    // Record immutable escrow ledger entry
+    try {
+      const escrowTxn = await WalletTransaction.create({
+        user: adminId,
+        type: 'jackpot_prize_escrow',
+        amountMoney: -prizePoolEscrowNaira,
+        coinsChange: 0,
+        balanceBefore: hostBalanceBefore,
+        balanceAfter: hostBalanceFinal,
+        description: `Escrow locked for Jackpot Room "${session.jackpot.title}" (${parsedWinnerCount} winner${parsedWinnerCount > 1 ? 's' : ''})`,
+        reference: `jackpot_escrow:${session._id}:${adminId}`,
+        status: 'completed',
+        metadata: {
+          sessionId: String(session._id),
+          roomCategory: 'jackpot',
+          winnerCount: parsedWinnerCount,
+          prizeBreakdown: cleanBreakdown
+        }
+      });
+      emitAdminTransaction(io, escrowTxn);
+    } catch (txnErr) {
+      console.error('Escrow WalletTransaction error:', txnErr);
+    }
+
+    emitWalletUpdate(io, String(adminId), { balance: hostBalanceFinal });
 
     const sessionObj: any = session.toObject();
     sessionObj.hostDisplayName = adminUser.displayName;
     await registerActiveRoom(gamePin, sessionObj, quiz);
 
-    const io = req.app.get('socketio');
     emitJackpotLiveUpdate(io);
 
     // Dispatch role-aware ZeptoMail notifications asynchronously so creation returns immediately:
@@ -660,14 +762,17 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
 
     return res.status(201).json({
       success: true,
-      message: 'Jackpot Event published! Share your promo flyer or open the host lobby whenever you are ready.',
+      message: `Jackpot Event published! ₦${prizePoolEscrowNaira.toLocaleString('en-NG')} prize pool locked in escrow.`,
+      remainingBalance: hostBalanceFinal,
       room: {
         id: String(session._id),
         gamePin,
         title: session.jackpot!.title,
         prizeLabel: session.jackpot!.prizeLabel,
-        winnerCount: session.jackpot!.winnerCount || 5,
-        prizeBreakdown: session.jackpot!.prizeBreakdown || [],
+        winnerCount: parsedWinnerCount,
+        prizeBreakdown: cleanBreakdown,
+        prizePoolEscrowNaira,
+        escrowStatus: 'locked',
         entryCostCoins: session.jackpot!.entryCostCoins,
         playerLimit: session.playerLimit,
         totalQuestions: randomizedQuestions.length,
@@ -800,8 +905,10 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
         gamePin: s.gamePin,
         title: s.jackpot?.title || 'Jackpot Room',
         prizeLabel: s.jackpot?.prizeLabel || '',
-        winnerCount: s.jackpot?.winnerCount || 5,
+        winnerCount: s.jackpot?.winnerCount || 1,
         prizeBreakdown: s.jackpot?.prizeBreakdown || [],
+        prizePoolEscrowNaira: s.jackpot?.prizePoolEscrowNaira || 0,
+        escrowStatus: s.jackpot?.escrowStatus || 'none',
         entryCostCoins: s.jackpot?.entryCostCoins ?? 3,
         playerLimit: s.playerLimit,
         playersJoined: s.players.length,
@@ -871,8 +978,10 @@ export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response)
         gamePin: session.gamePin,
         title: session.jackpot.title,
         prizeLabel: session.jackpot.prizeLabel,
-        winnerCount: session.jackpot.winnerCount || 5,
+        winnerCount: session.jackpot.winnerCount || 1,
         prizeBreakdown: session.jackpot.prizeBreakdown || [],
+        prizePoolEscrowNaira: session.jackpot.prizePoolEscrowNaira || 0,
+        escrowStatus: session.jackpot.escrowStatus || 'none',
         entryCostCoins: session.jackpot.entryCostCoins,
         playerLimit: session.playerLimit,
         playersJoined: session.players.length,
@@ -938,13 +1047,22 @@ export const adminCancelJackpotRoom = async (req: AuthRequest, res: Response) =>
       'This Jackpot Room was cancelled by the admin. Any entry coins have been automatically refunded to your wallet.'
     );
 
+    const refundParts: string[] = [];
+    if (result.refundedCount > 0) {
+      refundParts.push(`refunded ${result.totalCoinsRefunded} coins across ${result.refundedCount} player(s)`);
+    }
+    if (result.escrowRefundedNaira > 0) {
+      refundParts.push(`returned ₦${result.escrowRefundedNaira.toLocaleString('en-NG')} escrow to host wallet`);
+    }
+
     return res.status(200).json({
       success: true,
-      message: result.refundedCount > 0
-        ? `Jackpot Room cancelled. Refunded ${result.totalCoinsRefunded} coins across ${result.refundedCount} player(s).`
+      message: refundParts.length > 0
+        ? `Jackpot Room cancelled — ${refundParts.join(' and ')}.`
         : 'Jackpot Room cancelled.',
       refundedCount: result.refundedCount,
-      totalCoinsRefunded: result.totalCoinsRefunded
+      totalCoinsRefunded: result.totalCoinsRefunded,
+      escrowRefundedNaira: result.escrowRefundedNaira
     });
   } catch (error: any) {
     return sendServerError(res, error, 'adminCancelJackpotRoom');

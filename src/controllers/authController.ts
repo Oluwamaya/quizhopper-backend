@@ -190,7 +190,7 @@ const validatePhone = (raw: unknown): { valid: boolean; value: string; error?: s
   return { valid: true, value: trimmed };
 };
 
-const serializeAuthUser = (user: any, hasPasswordOverride?: boolean) => ({
+const serializeAuthUser = (user: any, hasPasswordOverride?: boolean, hasPinOverride?: boolean) => ({
   id: user._id,
   displayName: user.displayName,
   email: user.email,
@@ -201,10 +201,17 @@ const serializeAuthUser = (user: any, hasPasswordOverride?: boolean) => ({
   isPremium: user.isPremium,
   isAdmin: Boolean(user.isAdmin || user.isSuperAdmin),
   isSuperAdmin: Boolean(user.isSuperAdmin),
-  balance: user.balance,
+  balance: user.balance || 0,
   coins: user.coins || 0,
+  paidCoins: user.paidCoins ?? 0,
+  bonusCoins: user.bonusCoins ?? 0,
   salesCount: user.salesCount,
   hasGoogle: Boolean(user.googleId),
+  hasTransactionPin:
+    hasPinOverride !== undefined
+      ? hasPinOverride
+      : Boolean(user.transactionPinSetAt || user.transactionPinHash),
+  savedBankAccounts: Array.isArray(user.savedBankAccounts) ? user.savedBankAccounts : [],
   ...(hasPasswordOverride !== undefined
     ? { hasPassword: hasPasswordOverride }
     : (user.password !== undefined ? { hasPassword: Boolean(user.password) } : {}))
@@ -349,6 +356,8 @@ export const register = async (req: Request, res: Response) => {
       isPremium: false,
       balance: 0,
       coins: config.signupCoinGift,
+      paidCoins: 0,
+      bonusCoins: config.signupCoinGift,
       salesCount: 0
     });
 
@@ -982,6 +991,8 @@ export const devLogin = async (req: Request, res: Response) => {
         isSuperAdmin: isFirst,
         balance: 0,
         coins: config.signupCoinGift,
+        paidCoins: 0,
+        bonusCoins: config.signupCoinGift,
         salesCount: 0
       });
 
@@ -1025,14 +1036,14 @@ export const subscribePush = async (req: AuthRequest, res: Response) => {
 // Get current logged-in user profile
 export const getMe = async (req: AuthRequest, res: Response) => {
   try {
-    const user = await User.findById(req.userId).select('+password');
+    const user = await User.findById(req.userId).select('+password +transactionPinHash');
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
     return res.status(200).json({
       success: true,
-      user: serializeAuthUser(user, Boolean(user.password))
+      user: serializeAuthUser(user, Boolean(user.password), Boolean(user.transactionPinHash))
     });
   } catch (error: any) {
     return sendServerError(res, error, 'getMe');
@@ -1077,7 +1088,7 @@ export const buyCoins = async (req: AuthRequest, res: Response) => {
     // read-check-then-save() is unsafe under concurrent requests.
     const user = await User.findOneAndUpdate(
       { _id: req.userId, balance: { $gte: totalCost } },
-      { $inc: { balance: -totalCost, coins: amount } },
+      { $inc: { balance: -totalCost, coins: amount, paidCoins: amount } },
       { new: true }
     );
 
@@ -1092,17 +1103,27 @@ export const buyCoins = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Log Wallet Transaction
+    const balanceAfter = user.balance;
+    const balanceBefore = balanceAfter + totalCost;
+
+    // Log Wallet Transaction with before/after Naira snapshot
     const txn = await WalletTransaction.create({
       user: user._id,
       type: 'buy_coins',
       amountMoney: -totalCost,
       coinsChange: amount,
+      balanceBefore,
+      balanceAfter,
       description: `Purchased ${amount} Hosting Coins (₦ ${totalCost.toLocaleString()})`,
       status: 'completed'
     });
     emitAdminTransaction(req.app.get('socketio'), txn);
-    emitWalletUpdate(req.app.get('socketio'), String(user._id), { coins: user.coins, balance: user.balance });
+    emitWalletUpdate(req.app.get('socketio'), String(user._id), {
+      coins: user.coins,
+      paidCoins: user.paidCoins,
+      bonusCoins: user.bonusCoins,
+      balance: user.balance
+    });
 
     return res.status(200).json({
       success: true,

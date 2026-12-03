@@ -11,6 +11,15 @@ export interface IPushSubscription {
 
 export type UserStatus = 'pending' | 'active' | 'suspended';
 
+export interface ISavedBankAccount {
+  bankCode: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  recipientCode: string;
+  createdAt: Date;
+}
+
 export interface IUser extends Document {
   displayName: string;
   email: string;
@@ -29,9 +38,21 @@ export interface IUser extends Document {
   isPremium: boolean;
   isAdmin: boolean;
   isSuperAdmin: boolean;
-  balance: number;      // Earnings from marketplace sales (in USD)
-  coins: number;        // Credits to host games beyond limit
+  isCreator: boolean;
+  creatorHandle?: string;
+  creatorSocialPlatform?: string;
+  creatorSocialUrl?: string;
+  creatorBio?: string;
+  balance: number;      // Unified Naira wallet (deposits, winnings, creator escrows, withdrawals)
+  coins: number;        // Total coins (paidCoins + bonusCoins)
+  paidCoins: number;    // Coins bought with real Naira (required for paid Creator prize rooms)
+  bonusCoins: number;   // Free signup/promotional coins (usable for hosting, AI, and Admin Jackpot rooms)
   salesCount: number;   // Total copy count of quizzes sold
+  transactionPinHash?: string; // bcrypt hash of 4-digit withdrawal PIN (select: false)
+  transactionPinSetAt?: Date;
+  pinFailedAttempts: number;
+  pinLockedUntil?: Date;
+  savedBankAccounts: ISavedBankAccount[];
   pushSubscriptions: IPushSubscription[];
   createdAt: Date;
 }
@@ -44,6 +65,15 @@ const PushSubscriptionSchema = new Schema<IPushSubscription>({
     p256dh: { type: String, required: true }
   }
 });
+
+const SavedBankAccountSchema = new Schema<ISavedBankAccount>({
+  bankCode: { type: String, required: true, maxlength: 32 },
+  bankName: { type: String, required: true, maxlength: 120 },
+  accountNumber: { type: String, required: true, maxlength: 20 },
+  accountName: { type: String, required: true, maxlength: 120 },
+  recipientCode: { type: String, required: true, maxlength: 120 },
+  createdAt: { type: Date, default: Date.now }
+}, { _id: false });
 
 const UserSchema = new Schema<IUser>({
   displayName: { type: String, required: true, maxlength: 32 },
@@ -67,9 +97,21 @@ const UserSchema = new Schema<IUser>({
   isPremium: { type: Boolean, default: false },
   isAdmin: { type: Boolean, default: false },
   isSuperAdmin: { type: Boolean, default: false },
+  isCreator: { type: Boolean, default: false },
+  creatorHandle: { type: String, trim: true, maxlength: 40 },
+  creatorSocialPlatform: { type: String, trim: true, maxlength: 40 },
+  creatorSocialUrl: { type: String, trim: true, maxlength: 250 },
+  creatorBio: { type: String, trim: true, maxlength: 180 },
   balance: { type: Number, default: 0 },
   coins: { type: Number, default: 0 },
+  paidCoins: { type: Number, default: 0 },
+  bonusCoins: { type: Number, default: 0 },
   salesCount: { type: Number, default: 0 },
+  transactionPinHash: { type: String, select: false },
+  transactionPinSetAt: { type: Date },
+  pinFailedAttempts: { type: Number, default: 0 },
+  pinLockedUntil: { type: Date },
+  savedBankAccounts: [SavedBankAccountSchema],
   pushSubscriptions: [PushSubscriptionSchema],
   createdAt: { type: Date, default: Date.now }
 });

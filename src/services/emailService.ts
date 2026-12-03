@@ -403,6 +403,140 @@ export const sendJackpotSuperAdminAlertEmail = async (params: {
   });
 };
 
+export const sendTransactionPinOtpEmail = async (params: {
+  to: string;
+  name: string;
+  code: string;
+  isReset?: boolean;
+}) => {
+  const heading = params.isReset ? 'Reset Your Transaction PIN' : 'Set Your Transaction PIN';
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong>${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 16px;">Use this 6-digit verification code to ${params.isReset ? 'reset' : 'set up'} your 4-digit Quiz Hopper Withdrawal Transaction PIN:</p>
+    <div style="margin:0 0 20px;padding:16px;background:#0e0920;border:1.5px solid #4c3a8a;border-radius:12px;text-align:center;font-size:30px;font-weight:900;letter-spacing:8px;color:#fbd38d;">
+      ${escapeHtml(params.code)}
+    </div>
+    <p style="margin:0;font-size:13px;color:#a0aec0;">This code expires in <strong>15 minutes</strong>. Never share your OTP or Transaction PIN with anyone.</p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `${heading} — Code: ${params.code}`,
+    html: wrapEmailLayout(heading, bodyHtml)
+  });
+};
+
+export const sendPinLockoutAlertEmail = async (params: { to: string; name: string }) => {
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong>${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 14px;">Withdrawals on your Quiz Hopper account have been temporarily locked for <strong>30 minutes</strong> after 5 consecutive incorrect Transaction PIN attempts.</p>
+    <p style="margin:0;font-size:13px;color:#feb2b2;">If this was not you, reset your password immediately or reply to this email (${escapeHtml(env.ZEPTO_MAIL_SUPPORT_EMAIL)}).</p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: 'Security Alert: Withdrawal PIN Temporarily Locked',
+    html: wrapEmailLayout('Withdrawal Security Alert', bodyHtml),
+    useSupportSender: true
+  });
+};
+
+export const sendWithdrawalReceiptEmail = async (params: {
+  to: string;
+  name: string;
+  amountRequested: number;
+  feePercent: number;
+  feeAmount: number;
+  netAmount: number;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  reference: string;
+}) => {
+  const maskedAcct = params.accountNumber.length >= 4
+    ? `••••••${params.accountNumber.slice(-4)}`
+    : params.accountNumber;
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong>${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 18px;">Your bank withdrawal from Quiz Hopper has been <strong>completed</strong>!</p>
+    <div style="background:#0e0920;border:1.5px solid #38a169;border-radius:12px;padding:18px;margin:0 0 18px;">
+      <p style="margin:0 0 8px;"><strong style="color:#68d391;">Amount Sent to Bank:</strong> ₦${params.netAmount.toLocaleString()}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#cbd5e0;">Gross Requested:</strong> ₦${params.amountRequested.toLocaleString()}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#cbd5e0;">System Fee (${params.feePercent}%):</strong> ₦${params.feeAmount.toLocaleString()}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#cbd5e0;">Destination:</strong> ${escapeHtml(params.bankName)} (${escapeHtml(maskedAcct)}) — ${escapeHtml(params.accountName)}</p>
+      <p style="margin:0;"><strong style="color:#cbd5e0;">Reference:</strong> ${escapeHtml(params.reference)}</p>
+    </div>
+    <p style="margin:0;font-size:13px;color:#a0aec0;">Funds typically arrive in your bank account within seconds to a few minutes. Reply directly to this email if you need assistance.</p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `Withdrawal Completed: ₦${params.netAmount.toLocaleString()} sent to ${params.bankName}`,
+    html: wrapEmailLayout('Withdrawal Receipt', bodyHtml),
+    useSupportSender: true
+  });
+};
+
+export const sendWithdrawalRefundEmail = async (params: {
+  to: string;
+  name: string;
+  amountRefunded: number;
+  bankName: string;
+  reference: string;
+  reason: string;
+}) => {
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong>${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 16px;">Your withdrawal to <strong>${escapeHtml(params.bankName)}</strong> could not be completed, so the full amount has been <strong>automatically refunded</strong> to your Quiz Hopper wallet.</p>
+    <div style="background:#0e0920;border:1px solid #d69e2e;border-radius:12px;padding:16px;margin:0 0 16px;">
+      <p style="margin:0 0 6px;"><strong style="color:#fbd38d;">Refunded to Wallet:</strong> +₦${params.amountRefunded.toLocaleString()}</p>
+      <p style="margin:0 0 6px;"><strong style="color:#cbd5e0;">Reference:</strong> ${escapeHtml(params.reference)}</p>
+      <p style="margin:0;"><strong style="color:#cbd5e0;">Reason:</strong> ${escapeHtml(params.reason)}</p>
+    </div>
+    <p style="margin:0;font-size:13px;color:#a0aec0;">You can retry the withdrawal anytime from your Wallet &amp; Ledger tab.</p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `Withdrawal Refunded: +₦${params.amountRefunded.toLocaleString()} returned to your wallet`,
+    html: wrapEmailLayout('Withdrawal Refund Notice', bodyHtml),
+    useSupportSender: true
+  });
+};
+
+export const sendPrizeWalletPayoutEmail = async (params: {
+  to: string;
+  name: string;
+  rank: number;
+  roomTitle: string;
+  prizeNaira: number;
+  score: number;
+  totalAnswerTimeMs: number;
+  roomCategory: 'jackpot' | 'creator';
+}) => {
+  const timeSec = ((params.totalAnswerTimeMs || 0) / 1000).toFixed(2);
+  const label = params.roomCategory === 'creator' ? 'Creator Prize Room' : 'Jackpot Room';
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Congratulations, <strong>${escapeHtml(params.name)}</strong>! 🏆</p>
+    <p style="margin:0 0 18px;">You finished <strong>#${params.rank}</strong> in the ${label} <strong>"${escapeHtml(params.roomTitle)}"</strong> and your winnings have been <strong>credited straight to your Quiz Hopper wallet</strong>!</p>
+    <div style="background:#0e0920;border:1.5px solid #38a169;border-radius:12px;padding:18px;margin:0 0 18px;">
+      <p style="margin:0 0 8px;"><strong style="color:#68d391;">Prize Credited:</strong> +₦${params.prizeNaira.toLocaleString()}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Final Rank:</strong> #${params.rank}</p>
+      <p style="margin:0 0 8px;"><strong style="color:#fbd38d;">Score:</strong> ${params.score} pts</p>
+      <p style="margin:0;"><strong style="color:#fbd38d;">Total Answer Time:</strong> ${timeSec}s</p>
+    </div>
+    <p style="margin:0;font-size:14px;color:#cbd5e0;">Open your <strong>Wallet &amp; Ledger</strong> tab anytime to withdraw your winnings straight to your bank account or buy coins.</p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `🏆 +₦${params.prizeNaira.toLocaleString()} Credited! You won #${params.rank} in "${params.roomTitle}"`,
+    html: wrapEmailLayout('Winnings Credited to Wallet', bodyHtml),
+    useSupportSender: true
+  });
+};
+
 export const sendPlatformAnnouncementEmail = async (params: {
   to: string;
   name: string;

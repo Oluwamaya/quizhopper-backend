@@ -33,7 +33,7 @@ export const emitAdminTransaction = async (io: Server | undefined | null, transa
 export const emitWalletUpdate = (
   io: Server | undefined | null,
   userId: string | undefined | null,
-  wallet: { coins?: number; balance?: number }
+  wallet: { coins?: number; paidCoins?: number; bonusCoins?: number; balance?: number }
 ) => {
   if (!io || !userId) return;
   io.to(`user:${userId}`).emit('wallet_updated', wallet);

@@ -5,8 +5,13 @@ import { GameSession, IGameSession, IJackpotWinner } from '../models/GameSession
 import { JackpotEntry } from '../models/JackpotEntry';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
+import { getGlobalConfig } from '../models/AppConfig';
 import { emitAdminTransaction, emitWalletUpdate } from '../utils/adminEvents';
-import { sendJackpotRefundEmail, sendJackpotWinnerEmail } from './emailService';
+import {
+  sendJackpotRefundEmail,
+  sendJackpotWinnerEmail,
+  sendPrizeWalletPayoutEmail
+} from './emailService';
 
 // Cryptographically unbiased Fisher-Yates shuffle
 export const shuffleArray = <T>(items: T[]): T[] => {
@@ -115,10 +120,10 @@ export const rankJackpotPlayers = (players: any[], questions: IQuestion[]): Rank
   return enriched;
 };
 
-// Computes the Top N winners (1..5, default 5) enriched with authoritative User
-// contact details (displayName, email, phone) & per-rank prizeNaira for manual admin payout.
+// Computes the Top N winners (1..5) enriched with authoritative User contact details
+// and their allocated per-rank prizeNaira from the room's prizeBreakdown.
 export const buildTop5Winners = async (session: any, questions: IQuestion[]): Promise<IJackpotWinner[]> => {
-  const maxWinners = Math.min(5, Math.max(1, Number(session.jackpot?.winnerCount) || 5));
+  const maxWinners = Math.min(5, Math.max(1, Number(session.jackpot?.winnerCount || 5)));
   const ranked = rankJackpotPlayers(session.players || [], questions).slice(0, maxWinners);
   const userIds = ranked
     .map((entry) => entry.player.userId)
@@ -130,17 +135,16 @@ export const buildTop5Winners = async (session: any, questions: IQuestion[]): Pr
   const userMap = new Map<string, any>(users.map((u) => [String(u._id), u]));
 
   const breakdownMap = new Map<number, number>();
-  for (const tier of session.jackpot?.prizeBreakdown || []) {
-    if (tier && Number(tier.rank) >= 1 && Number(tier.amountNaira) > 0) {
-      breakdownMap.set(Number(tier.rank), Math.round(Number(tier.amountNaira)));
+  for (const row of session.jackpot?.prizeBreakdown || []) {
+    if (row && Number.isFinite(Number(row.rank)) && Number.isFinite(Number(row.amountNaira))) {
+      breakdownMap.set(Number(row.rank), Math.max(0, Math.round(Number(row.amountNaira))));
     }
   }
 
   return ranked.map((entry, idx) => {
+    const rank = idx + 1;
     const uid = entry.player.userId ? String(entry.player.userId) : undefined;
     const userDoc = uid ? userMap.get(uid) : null;
-    const rank = idx + 1;
-    const prizeNaira = breakdownMap.get(rank);
     return {
       rank,
       userId: entry.player.userId,
@@ -152,12 +156,13 @@ export const buildTop5Winners = async (session: any, questions: IQuestion[]): Pr
       score: entry.score,
       totalAnswerTimeMs: entry.totalAnswerTimeMs,
       finishedAt: entry.finishedAt,
-      ...(prizeNaira !== undefined ? { prizeNaira } : {})
+      prizeNaira: breakdownMap.get(rank) || 0,
+      payoutCredited: false
     };
   });
 };
 
-// Public/player-safe view of a live Jackpot Room (never includes questions/answers)
+// Public/player-safe view of a live Jackpot or Creator Prize Room (never includes questions/answers)
 export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) => {
   const players = session.players || [];
   const paidCount = Math.max(session.jackpot?.paidSeatsCount ?? 0, players.length);
@@ -172,8 +177,14 @@ export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) =
     gamePin: matchedPlayer ? session.gamePin : undefined,
     title: session.jackpot?.title || 'Jackpot Room',
     prizeLabel: session.jackpot?.prizeLabel || '',
+    roomCategory: session.jackpot?.roomCategory || 'jackpot',
+    hostHandle: session.jackpot?.hostHandle || '',
+    hostSocialPlatform: session.jackpot?.hostSocialPlatform || '',
+    hostSocialUrl: session.jackpot?.hostSocialUrl || '',
     winnerCount: session.jackpot?.winnerCount || 5,
-    prizeBreakdown: Array.isArray(session.jackpot?.prizeBreakdown) ? session.jackpot.prizeBreakdown : [],
+    prizeBreakdown: session.jackpot?.prizeBreakdown || [],
+    prizePoolEscrowNaira: session.jackpot?.prizePoolEscrowNaira || 0,
+    escrowVerified: session.jackpot?.escrowStatus === 'locked' || session.jackpot?.escrowStatus === 'settled',
     entryCostCoins: session.jackpot?.entryCostCoins ?? 3,
     playerLimit: limit,
     playersJoined: paidCount,
@@ -184,6 +195,7 @@ export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) =
     defaultTimeLimit: session.jackpot?.defaultTimeLimit ?? 15,
     scheduledAt: session.jackpot?.scheduledAt || null,
     hasJoined: Boolean(matchedPlayer),
+    isOwner: Boolean(currentUserId && String(session.host) === String(currentUserId)),
     myNickname: matchedPlayer?.nickname,
     myAvatar: matchedPlayer?.avatar,
     createdAt: session.createdAt
@@ -261,14 +273,21 @@ export const refundSingleJackpotEntry = async (
         status: 'completed'
       });
 
+      const paidBack = entry.paidCoinsUsed > 0 || entry.bonusCoinsUsed > 0 ? entry.paidCoinsUsed : entry.coinsPaid;
+      const bonusBack = entry.bonusCoinsUsed || 0;
+
       const updatedUser = await User.findByIdAndUpdate(
         entry.user,
-        { $inc: { coins: entry.coinsPaid } },
+        { $inc: { coins: entry.coinsPaid, paidCoins: paidBack, bonusCoins: bonusBack } },
         { new: true }
       );
 
       emitAdminTransaction(io, txn);
-      emitWalletUpdate(io, String(entry.user), { coins: updatedUser?.coins });
+      emitWalletUpdate(io, String(entry.user), {
+        coins: updatedUser?.coins,
+        paidCoins: updatedUser?.paidCoins,
+        bonusCoins: updatedUser?.bonusCoins
+      });
       if (updatedUser?.email) {
         sendJackpotRefundEmail({
           to: updatedUser.email,
@@ -293,11 +312,11 @@ export const cancelAndRefundJackpotRoom = async (
   io: Server | undefined | null,
   sessionIdOrPin: { sessionId?: string; gamePin?: string },
   reason: string
-): Promise<{ session: IGameSession | null; refundedCount: number; totalCoinsRefunded: number }> => {
+): Promise<{ session: IGameSession | null; refundedCount: number; totalCoinsRefunded: number; escrowRefundedNaira: number }> => {
   const filter: any = { isJackpot: true };
   if (sessionIdOrPin.sessionId) filter._id = sessionIdOrPin.sessionId;
   else if (sessionIdOrPin.gamePin) filter.gamePin = sessionIdOrPin.gamePin;
-  else return { session: null, refundedCount: 0, totalCoinsRefunded: 0 };
+  else return { session: null, refundedCount: 0, totalCoinsRefunded: 0, escrowRefundedNaira: 0 };
 
   const now = new Date();
 
@@ -319,7 +338,7 @@ export const cancelAndRefundJackpotRoom = async (
     // Already cancelled? Check if any unpaid refund entries remain (crash recovery)
     const existing = await GameSession.findOne(filter);
     if (!existing || existing.state !== 'CANCELLED') {
-      return { session: existing, refundedCount: 0, totalCoinsRefunded: 0 };
+      return { session: existing, refundedCount: 0, totalCoinsRefunded: 0, escrowRefundedNaira: 0 };
     }
     session = existing;
   }
@@ -353,15 +372,22 @@ export const cancelAndRefundJackpotRoom = async (
           status: 'completed'
         });
 
+        const paidBack = claimed.paidCoinsUsed > 0 || claimed.bonusCoinsUsed > 0 ? claimed.paidCoinsUsed : claimed.coinsPaid;
+        const bonusBack = claimed.bonusCoinsUsed || 0;
+
         const updatedUser = await User.findByIdAndUpdate(
           claimed.user,
-          { $inc: { coins: claimed.coinsPaid } },
+          { $inc: { coins: claimed.coinsPaid, paidCoins: paidBack, bonusCoins: bonusBack } },
           { new: true }
         );
 
         totalCoinsRefunded += claimed.coinsPaid;
         emitAdminTransaction(io, txn);
-        emitWalletUpdate(io, String(claimed.user), { coins: updatedUser?.coins });
+        emitWalletUpdate(io, String(claimed.user), {
+          coins: updatedUser?.coins,
+          paidCoins: updatedUser?.paidCoins,
+          bonusCoins: updatedUser?.bonusCoins
+        });
         if (updatedUser?.email) {
           sendJackpotRefundEmail({
             to: updatedUser.email,
@@ -379,11 +405,268 @@ export const cancelAndRefundJackpotRoom = async (
     }
   }
 
+  // Atomically refund 100% of any locked escrow (prize pool + 0-coin creator platform fee)
+  // back to the hosting Admin / Content Creator's wallet on cancellation.
+  let escrowRefundedNaira = 0;
+  const escrowRefundClaim = await GameSession.findOneAndUpdate(
+    { _id: session._id, 'jackpot.escrowStatus': 'locked' },
+    { $set: { 'jackpot.escrowStatus': 'refunded' } },
+    { new: true }
+  );
+
+  if (escrowRefundClaim?.jackpot) {
+    const prizeEscrow = Math.max(0, Number(escrowRefundClaim.jackpot.prizePoolEscrowNaira || 0));
+    const feeEscrow = Math.max(0, Number(escrowRefundClaim.jackpot.platformFeeEscrowNaira || 0));
+    const totalEscrowReturn = prizeEscrow + feeEscrow;
+
+    if (totalEscrowReturn > 0) {
+      escrowRefundedNaira = totalEscrowReturn;
+      const hostUpdated = await User.findByIdAndUpdate(
+        escrowRefundClaim.host,
+        { $inc: { balance: totalEscrowReturn } },
+        { new: true }
+      );
+      const balanceAfter = hostUpdated?.balance ?? totalEscrowReturn;
+      const balanceBefore = Math.max(0, balanceAfter - totalEscrowReturn);
+      const isCreatorRoom = escrowRefundClaim.jackpot.roomCategory === 'creator';
+
+      try {
+        const escrowTxn = await WalletTransaction.create({
+          user: escrowRefundClaim.host,
+          type: isCreatorRoom ? 'creator_escrow_refund' : 'jackpot_escrow_refund',
+          amountMoney: totalEscrowReturn,
+          coinsChange: 0,
+          balanceBefore,
+          balanceAfter,
+          description: `Escrow refund for cancelled ${isCreatorRoom ? 'Creator Prize' : 'Jackpot'} Room "${title}" (${reason})`,
+          reference: `escrow_refund:${escrowRefundClaim._id}`,
+          status: 'completed'
+        });
+        emitAdminTransaction(io, escrowTxn);
+      } catch (escErr: any) {
+        if (escErr.code !== 11000) {
+          console.error(`Failed logging escrow refund for ${escrowRefundClaim._id}:`, escErr);
+        }
+      }
+
+      if (hostUpdated) {
+        emitWalletUpdate(io, String(hostUpdated._id), {
+          balance: hostUpdated.balance,
+          coins: hostUpdated.coins,
+          paidCoins: hostUpdated.paidCoins,
+          bonusCoins: hostUpdated.bonusCoins
+        });
+      }
+    }
+  }
+
   emitJackpotLiveUpdate(io);
-  return { session, refundedCount, totalCoinsRefunded };
+  return { session, refundedCount, totalCoinsRefunded, escrowRefundedNaira };
 };
 
-// Fire-and-forget ZeptoMail notification to each Top 5 winner after a Jackpot completes.
+// Atomically settles an escrowed Jackpot or Creator Prize Room upon completion:
+// 1. Credits each Top N winner's allocated Naira prize directly into their wallet.
+// 2. Refunds any unfilled rank prize pool back to the host's wallet.
+// 3. For paid Content Creator rooms, credits Creator's configured revenue share %
+//    (default 70%) strictly from real paidCoinsUsed entries.
+export const settleEscrowedRoomPayouts = async (
+  io: Server | undefined | null,
+  session: any,
+  winners: IJackpotWinner[]
+): Promise<{
+  settled: boolean;
+  totalWinnersPaidNaira: number;
+  unclaimedRefundNaira: number;
+  creatorRevenueNaira: number;
+}> => {
+  const roomCategory: 'jackpot' | 'creator' =
+    session.jackpot?.roomCategory === 'creator' ? 'creator' : 'jackpot';
+  const title = session.jackpot?.title || (roomCategory === 'creator' ? 'Creator Prize Room' : 'Jackpot Room');
+
+  // Claim escrow settlement atomically so a room can never settle twice
+  const claimed = await GameSession.findOneAndUpdate(
+    { _id: session._id, 'jackpot.escrowStatus': 'locked' },
+    {
+      $set: {
+        'jackpot.escrowStatus': 'settled',
+        'jackpot.payoutProcessedAt': new Date()
+      }
+    },
+    { new: true }
+  );
+
+  if (!claimed || !claimed.jackpot) {
+    return {
+      settled: false,
+      totalWinnersPaidNaira: 0,
+      unclaimedRefundNaira: 0,
+      creatorRevenueNaira: 0
+    };
+  }
+
+  const totalEscrow = Math.max(0, Number(claimed.jackpot.prizePoolEscrowNaira || 0));
+  let totalWinnersPaidNaira = 0;
+
+  // 1. Credit each qualifying winner's Naira wallet directly
+  for (const w of winners) {
+    const prizeNaira = Math.max(0, Math.round(Number(w.prizeNaira || 0)));
+    if (!w.userId || prizeNaira <= 0) continue;
+
+    // Never exceed the locked escrow budget
+    if (totalWinnersPaidNaira + prizeNaira > totalEscrow) continue;
+
+    const winRef = `prize_win:${claimed._id}:r${w.rank}:${w.userId}`;
+    try {
+      const winnerUser = await User.findByIdAndUpdate(
+        w.userId,
+        { $inc: { balance: prizeNaira } },
+        { new: true }
+      );
+      if (!winnerUser) continue;
+
+      const balanceAfter = winnerUser.balance;
+      const balanceBefore = Math.max(0, balanceAfter - prizeNaira);
+
+      const winTxn = await WalletTransaction.create({
+        user: winnerUser._id,
+        type: roomCategory === 'creator' ? 'creator_prize_win' : 'jackpot_prize_win',
+        amountMoney: prizeNaira,
+        coinsChange: 0,
+        balanceBefore,
+        balanceAfter,
+        description: `Won #${w.rank} in ${roomCategory === 'creator' ? 'Creator Prize' : 'Jackpot'} Room "${title}" (+₦${prizeNaira.toLocaleString()})`,
+        reference: winRef,
+        status: 'completed',
+        metadata: { sessionId: String(claimed._id), rank: w.rank, roomCategory }
+      });
+
+      w.payoutCredited = true;
+      totalWinnersPaidNaira += prizeNaira;
+
+      emitAdminTransaction(io, winTxn);
+      emitWalletUpdate(io, String(winnerUser._id), {
+        balance: winnerUser.balance,
+        coins: winnerUser.coins,
+        paidCoins: winnerUser.paidCoins,
+        bonusCoins: winnerUser.bonusCoins
+      });
+
+      if (winnerUser.email) {
+        sendPrizeWalletPayoutEmail({
+          to: winnerUser.email,
+          name: winnerUser.displayName || w.nickname,
+          rank: w.rank,
+          roomTitle: title,
+          prizeNaira,
+          score: w.score,
+          totalAnswerTimeMs: w.totalAnswerTimeMs,
+          roomCategory
+        }).catch(() => {});
+      }
+    } catch (winErr: any) {
+      if (winErr.code !== 11000) {
+        console.error(`[Escrow] Failed crediting winner rank #${w.rank} for ${claimed._id}:`, winErr);
+      }
+    }
+  }
+
+  // 2. Refund any unclaimed escrow (when fewer players finished than winnerCount) back to host
+  const unclaimedRefundNaira = Math.max(0, totalEscrow - totalWinnersPaidNaira);
+  if (unclaimedRefundNaira > 0) {
+    const hostRefundUser = await User.findByIdAndUpdate(
+      claimed.host,
+      { $inc: { balance: unclaimedRefundNaira } },
+      { new: true }
+    );
+    if (hostRefundUser) {
+      const balanceAfter = hostRefundUser.balance;
+      const balanceBefore = Math.max(0, balanceAfter - unclaimedRefundNaira);
+      try {
+        const unclaimedTxn = await WalletTransaction.create({
+          user: hostRefundUser._id,
+          type: roomCategory === 'creator' ? 'creator_escrow_refund' : 'jackpot_escrow_refund',
+          amountMoney: unclaimedRefundNaira,
+          coinsChange: 0,
+          balanceBefore,
+          balanceAfter,
+          description: `Unclaimed prize positions refunded from "${title}" (+₦${unclaimedRefundNaira.toLocaleString()})`,
+          reference: `escrow_unclaimed:${claimed._id}`,
+          status: 'completed'
+        });
+        emitAdminTransaction(io, unclaimedTxn);
+      } catch (e: any) {
+        if (e.code !== 11000) console.error('[Escrow] Unclaimed refund ledger error:', e);
+      }
+      emitWalletUpdate(io, String(hostRefundUser._id), {
+        balance: hostRefundUser.balance,
+        coins: hostRefundUser.coins,
+        paidCoins: hostRefundUser.paidCoins,
+        bonusCoins: hostRefundUser.bonusCoins
+      });
+    }
+  }
+
+  // 3. Content Creator paid-coin entry revenue share (default 70% Creator / 30% Platform)
+  let creatorRevenueNaira = 0;
+  if (roomCategory === 'creator' && (claimed.jackpot.entryCostCoins || 0) > 0) {
+    const [config, paidEntriesAgg] = await Promise.all([
+      getGlobalConfig(),
+      JackpotEntry.aggregate([
+        { $match: { gameSession: claimed._id, status: 'paid' } },
+        { $group: { _id: null, totalPaidCoins: { $sum: '$paidCoinsUsed' } } }
+      ])
+    ]);
+
+    const totalPaidCoins = paidEntriesAgg.length > 0 ? Number(paidEntriesAgg[0].totalPaidCoins || 0) : 0;
+    const sharePercent = Math.min(95, Math.max(0, Number(config.creatorRevenueSharePercent ?? 70)));
+    const grossEntryNaira = totalPaidCoins * (config.coinPrice || 200);
+    creatorRevenueNaira = Math.round((grossEntryNaira * sharePercent) / 100);
+
+    if (creatorRevenueNaira > 0) {
+      const creatorUser = await User.findByIdAndUpdate(
+        claimed.host,
+        { $inc: { balance: creatorRevenueNaira } },
+        { new: true }
+      );
+      if (creatorUser) {
+        const balanceAfter = creatorUser.balance;
+        const balanceBefore = Math.max(0, balanceAfter - creatorRevenueNaira);
+        try {
+          const revTxn = await WalletTransaction.create({
+            user: creatorUser._id,
+            type: 'creator_revenue_share',
+            amountMoney: creatorRevenueNaira,
+            coinsChange: 0,
+            balanceBefore,
+            balanceAfter,
+            description: `Creator ${sharePercent}% entry revenue share for "${title}" (${totalPaidCoins} paid coins)`,
+            reference: `creator_rev:${claimed._id}`,
+            status: 'completed',
+            metadata: { sessionId: String(claimed._id), totalPaidCoins, sharePercent, grossEntryNaira }
+          });
+          emitAdminTransaction(io, revTxn);
+        } catch (revErr: any) {
+          if (revErr.code !== 11000) console.error('[Escrow] Creator revenue share ledger error:', revErr);
+        }
+        emitWalletUpdate(io, String(creatorUser._id), {
+          balance: creatorUser.balance,
+          coins: creatorUser.coins,
+          paidCoins: creatorUser.paidCoins,
+          bonusCoins: creatorUser.bonusCoins
+        });
+      }
+    }
+  }
+
+  return {
+    settled: true,
+    totalWinnersPaidNaira,
+    unclaimedRefundNaira,
+    creatorRevenueNaira
+  };
+};
+
+// Fire-and-forget ZeptoMail notification for legacy non-escrowed Jackpot rooms
 export const notifyJackpotWinnersByEmail = (
   roomTitle: string,
   prizeLabel: string,
@@ -392,7 +675,7 @@ export const notifyJackpotWinnersByEmail = (
   if (!Array.isArray(winners) || winners.length === 0) return;
   Promise.allSettled(
     winners
-      .filter((w) => w.email)
+      .filter((w) => w.email && !w.payoutCredited)
       .map((w) =>
         sendJackpotWinnerEmail({
           to: w.email,
