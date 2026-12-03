@@ -4,12 +4,18 @@ import { Quiz } from '../models/Quiz';
 import { GameSession } from '../models/GameSession';
 import { JackpotEntry } from '../models/JackpotEntry';
 import { WalletTransaction } from '../models/WalletTransaction';
+import { Withdrawal } from '../models/Withdrawal';
 import { getGlobalConfig, IAppConfig } from '../models/AppConfig';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { sendServerError } from '../middlewares/errorHandler';
 import { emitWalletUpdate } from '../utils/adminEvents';
 import { env } from '../config/env';
 import { sendPlatformAnnouncementEmail } from '../services/emailService';
+import {
+  finalizeWithdrawalSuccess,
+  getPaystackMerchantBalance,
+  refundFailedWithdrawal
+} from '../services/withdrawalService';
 
 // Escape regex metacharacters so user search input is always treated as a
 // literal substring — an unescaped pattern could both cause a NoSQL/ReDoS
@@ -29,6 +35,7 @@ export const serializePublicConfig = (config: IAppConfig) => ({
   minWithdrawalNaira: config.minWithdrawalNaira ?? 1000,
   maxWithdrawalNaira: config.maxWithdrawalNaira ?? 100000,
   dailyWithdrawalLimitNaira: config.dailyWithdrawalLimitNaira ?? 250000,
+  withdrawalMode: config.withdrawalMode || 'auto_paystack',
   creatorRevenueSharePercent: config.creatorRevenueSharePercent ?? 70,
   creatorFreeGiveawayFeePercent: config.creatorFreeGiveawayFeePercent ?? 5,
   updatedAt: config.updatedAt
@@ -71,6 +78,7 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
       minWithdrawalNaira,
       maxWithdrawalNaira,
       dailyWithdrawalLimitNaira,
+      withdrawalMode,
       creatorRevenueSharePercent,
       creatorFreeGiveawayFeePercent
     } = req.body;
@@ -150,6 +158,13 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
       config.dailyWithdrawalLimitNaira = Math.round(val);
     }
 
+    if (withdrawalMode !== undefined) {
+      if (withdrawalMode !== 'auto_paystack' && withdrawalMode !== 'manual_queue') {
+        return res.status(400).json({ success: false, message: 'Withdrawal mode must be auto_paystack or manual_queue' });
+      }
+      config.withdrawalMode = withdrawalMode;
+    }
+
     if (creatorRevenueSharePercent !== undefined) {
       const val = Number(creatorRevenueSharePercent);
       if (!Number.isFinite(val) || val < 0 || val > 95) {
@@ -186,7 +201,7 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// Retrieve overall platform statistics + separated Normal Gameplay vs Jackpot Wallet accounting (Super Admin only)
+// Retrieve overall platform statistics + Live Paystack Treasury + Accumulated Earnings + Separated Wallets (Super Admin only)
 export const getPlatformStats = async (req: AuthRequest, res: Response) => {
   try {
     const config = await getGlobalConfig();
@@ -205,7 +220,11 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
       totalJackpotPaidEntries,
       coinsAgg,
       depositAgg,
-      txnBreakdown
+      txnBreakdown,
+      userBalancesAgg,
+      activeEscrowAgg,
+      withdrawalAgg,
+      paystackBalance
     ] = await Promise.all([
       User.countDocuments(),
       Quiz.countDocuments({ isDefault: false }),
@@ -232,18 +251,61 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
             _id: '$type',
             totalCoins: { $sum: '$coinsChange' },
             totalMoney: { $sum: '$amountMoney' },
+            totalFees: { $sum: { $ifNull: ['$feeAmount', 0] } },
             count: { $sum: 1 }
           }
         }
-      ])
+      ]),
+      User.aggregate([
+        { $group: { _id: null, totalBalance: { $sum: { $ifNull: ['$balance', 0] } } } }
+      ]),
+      GameSession.aggregate([
+        {
+          $match: {
+            isJackpot: true,
+            'jackpot.escrowStatus': 'locked',
+            state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }
+          }
+        },
+        {
+          $group: {
+            _id: null,
+            prizeEscrow: { $sum: { $ifNull: ['$jackpot.prizePoolEscrowNaira', 0] } },
+            feeEscrow: { $sum: { $ifNull: ['$jackpot.platformFeeEscrowNaira', 0] } }
+          }
+        }
+      ]),
+      Withdrawal.aggregate([
+        {
+          $group: {
+            _id: '$status',
+            count: { $sum: 1 },
+            totalRequested: { $sum: '$amountRequested' },
+            totalFees: { $sum: '$feeAmount' },
+            totalNet: { $sum: '$netAmount' }
+          }
+        }
+      ]),
+      getPaystackMerchantBalance()
     ]);
 
-    const byType = new Map<string, { totalCoins: number; totalMoney: number; count: number }>();
+    const byType = new Map<string, { totalCoins: number; totalMoney: number; totalFees: number; count: number }>();
     for (const row of txnBreakdown) {
       byType.set(row._id, {
         totalCoins: row.totalCoins || 0,
         totalMoney: row.totalMoney || 0,
+        totalFees: row.totalFees || 0,
         count: row.count || 0
+      });
+    }
+
+    const wdByStatus = new Map<string, { count: number; totalRequested: number; totalFees: number; totalNet: number }>();
+    for (const row of withdrawalAgg) {
+      wdByStatus.set(row._id, {
+        count: row.count || 0,
+        totalRequested: row.totalRequested || 0,
+        totalFees: row.totalFees || 0,
+        totalNet: row.totalNet || 0
       });
     }
 
@@ -257,21 +319,96 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
     const totalCoinsPurchased = byType.get('buy_coins')?.totalCoins || 0;
     const signupBonusCoins = byType.get('signup_bonus')?.totalCoins || 0;
 
-    // Separated Jackpot Wallet calculations
+    // Separated Jackpot / Prize Room calculations
     const jackpotGrossCoins = Math.abs(byType.get('jackpot_entry')?.totalCoins || 0);
     const jackpotRefundedCoins = Math.abs(byType.get('jackpot_refund')?.totalCoins || 0);
     const jackpotNetCoins = Math.max(0, jackpotGrossCoins - jackpotRefundedCoins);
+    const lockedEscrowNaira = activeEscrowAgg.length > 0 ? Number(activeEscrowAgg[0].prizeEscrow || 0) : 0;
+    const activeLockedPlatformFeeNaira = activeEscrowAgg.length > 0 ? Number(activeEscrowAgg[0].feeEscrow || 0) : 0;
+    const totalPrizesPaidNaira =
+      Math.abs(byType.get('jackpot_prize_win')?.totalMoney || 0) +
+      Math.abs(byType.get('creator_prize_win')?.totalMoney || 0);
+    const escrowRefundedNaira =
+      Math.abs(byType.get('jackpot_escrow_refund')?.totalMoney || 0) +
+      Math.abs(byType.get('creator_escrow_refund')?.totalMoney || 0);
+
+    // Withdrawals aggregation
+    const wdCompleted = wdByStatus.get('completed') || { count: 0, totalRequested: 0, totalFees: 0, totalNet: 0 };
+    const wdPendingApproval = wdByStatus.get('pending_approval') || { count: 0, totalRequested: 0, totalFees: 0, totalNet: 0 };
+    const wdProcessing = wdByStatus.get('processing') || { count: 0, totalRequested: 0, totalFees: 0, totalNet: 0 };
+    const wdFailed = wdByStatus.get('failed') || { count: 0, totalRequested: 0, totalFees: 0, totalNet: 0 };
+    const wdReversed = wdByStatus.get('reversed') || { count: 0, totalRequested: 0, totalFees: 0, totalNet: 0 };
+
+    // Treasury & Float Coverage (Paystack NGN Balance vs All User Wallet + Escrow Obligations)
+    const totalUserWalletLiabilitiesNaira = userBalancesAgg.length > 0
+      ? Number((userBalancesAgg[0].totalBalance || 0).toFixed(2))
+      : 0;
+    const totalObligationsNaira = Number((totalUserWalletLiabilitiesNaira + lockedEscrowNaira + wdPendingApproval.totalNet + wdProcessing.totalNet).toFixed(2));
+    const floatSurplusNaira = paystackBalance.available && paystackBalance.balanceNaira !== null
+      ? Number((paystackBalance.balanceNaira - totalObligationsNaira).toFixed(2))
+      : null;
+    const floatStatus: 'healthy' | 'low' | 'unavailable' =
+      floatSurplusNaira === null ? 'unavailable' : floatSurplusNaira >= 0 ? 'healthy' : 'low';
+
+    // Realized Platform System Earnings (Naira)
+    const withdrawalFeeEarningsNaira = Math.round(wdCompleted.totalFees);
+    const hostingCoinRevenueNaira = hostingCoinsSpent * coinPrice;
+    const aiCoinRevenueNaira = aiCoinsSpent * coinPrice;
+    const creatorRevenueSharePaidNaira = Math.abs(byType.get('creator_revenue_share')?.totalMoney || 0);
+    const jackpotNetCoinRevenueNaira = Math.max(0, jackpotNetCoins * coinPrice - creatorRevenueSharePaidNaira);
+    const creatorGiveawayFeesGross = Math.abs(byType.get('creator_platform_fee')?.totalMoney || 0);
+    const creatorGiveawayFeesNaira = Math.max(0, creatorGiveawayFeesGross - activeLockedPlatformFeeNaira);
+    const totalAccumulatedEarningsNaira =
+      withdrawalFeeEarningsNaira +
+      hostingCoinRevenueNaira +
+      aiCoinRevenueNaira +
+      jackpotNetCoinRevenueNaira +
+      creatorGiveawayFeesNaira;
 
     return res.status(200).json({
       success: true,
       stats: {
         coinPrice,
+        withdrawalMode: config.withdrawalMode || 'auto_paystack',
         totalUsers,
         totalQuizzes,
         activeSessions,
         totalFinishedGames,
         totalCoinsAccumulated,
         totalMoneyDeposited,
+        treasury: {
+          paystack: paystackBalance,
+          totalUserWalletLiabilitiesNaira,
+          activeLockedEscrowNaira: lockedEscrowNaira,
+          activeLockedPlatformFeeNaira,
+          pendingPayoutsNetNaira: wdPendingApproval.totalNet + wdProcessing.totalNet,
+          totalObligationsNaira,
+          floatSurplusNaira,
+          floatStatus
+        },
+        earnings: {
+          totalAccumulatedEarningsNaira,
+          withdrawalFeeEarningsNaira,
+          hostingCoinRevenueNaira,
+          aiCoinRevenueNaira,
+          jackpotNetCoinRevenueNaira,
+          creatorGiveawayFeesNaira,
+          creatorRevenueSharePaidNaira
+        },
+        withdrawals: {
+          completedCount: wdCompleted.count,
+          completedGrossNaira: wdCompleted.totalRequested,
+          completedNetSentNaira: wdCompleted.totalNet,
+          completedFeesNaira: wdCompleted.totalFees,
+          pendingApprovalCount: wdPendingApproval.count,
+          pendingApprovalGrossNaira: wdPendingApproval.totalRequested,
+          pendingApprovalNetNaira: wdPendingApproval.totalNet,
+          processingCount: wdProcessing.count,
+          processingGrossNaira: wdProcessing.totalRequested,
+          processingNetNaira: wdProcessing.totalNet,
+          failedRefundedCount: wdFailed.count + wdReversed.count,
+          failedRefundedNaira: wdFailed.totalRequested + wdReversed.totalRequested
+        },
         wallets: {
           normal: {
             hostingCoinsSpent,
@@ -293,6 +430,9 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
             refundedNairaValue: jackpotRefundedCoins * coinPrice,
             netCoinsCollected: jackpotNetCoins,
             netNairaValue: jackpotNetCoins * coinPrice,
+            lockedEscrowNaira,
+            totalPrizesPaidNaira,
+            escrowRefundedNaira,
             liveRooms: jackpotLiveRooms,
             finishedRooms: jackpotFinishedRooms,
             cancelledRooms: jackpotCancelledRooms,
@@ -416,12 +556,25 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
     if (isCreator !== undefined) {
       updateFields.isCreator = !!isCreator;
     }
+    const existingTarget = await User.findById(targetUserId).select('balance');
+    if (!existingTarget) {
+      return res.status(404).json({ success: false, message: 'Target user not found' });
+    }
+
     if (balance !== undefined) {
       const numericBalance = Number(balance);
       if (!Number.isFinite(numericBalance) || numericBalance < 0) {
         return res.status(400).json({ success: false, message: 'Balance must be a non-negative number' });
       }
-      updateFields.balance = numericBalance;
+      // Treasury Integrity Guardrail: Naira balances must come strictly from real Paystack deposits
+      // or escrowed winnings — never manual inflation — so User Wallets and Paystack stay 100% in sync.
+      if (Math.abs(numericBalance - Number(existingTarget.balance || 0)) > 0.001) {
+        return res.status(400).json({
+          success: false,
+          code: 'MANUAL_BALANCE_EDIT_DISABLED',
+          message: 'Naira wallet balances cannot be edited manually — fund wallets via Paystack Deposit so system wallets and Paystack treasury stay 100% in sync.'
+        });
+      }
     }
     if (coins !== undefined) {
       const numericCoins = Number(coins);
@@ -610,5 +763,148 @@ export const getAllTransactions = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     return sendServerError(res, error, 'getAllTransactions');
+  }
+};
+
+// Super Admin: List all bank withdrawals with status filter & status counts
+export const getAdminWithdrawals = async (req: AuthRequest, res: Response) => {
+  try {
+    const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(String(req.query.limit || '15'), 10) || 15));
+    const statusFilter = typeof req.query.status === 'string' && req.query.status !== 'all'
+      ? req.query.status.trim()
+      : undefined;
+
+    const filter: any = {};
+    if (statusFilter && ['pending_approval', 'processing', 'completed', 'failed', 'reversed'].includes(statusFilter)) {
+      filter.status = statusFilter;
+    }
+
+    const [totalCount, statusBuckets, withdrawals] = await Promise.all([
+      Withdrawal.countDocuments(filter),
+      Withdrawal.aggregate([
+        { $group: { _id: '$status', count: { $sum: 1 }, totalNet: { $sum: '$netAmount' } } }
+      ]),
+      Withdrawal.find(filter)
+        .populate('user', 'displayName email phone')
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+    ]);
+
+    const counts: Record<string, number> = {
+      all: 0,
+      pending_approval: 0,
+      processing: 0,
+      completed: 0,
+      failed: 0,
+      reversed: 0
+    };
+    for (const row of statusBuckets) {
+      const c = Number(row.count || 0);
+      counts.all += c;
+      if (row._id && counts[row._id] !== undefined) {
+        counts[row._id] = c;
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      withdrawals,
+      counts,
+      page,
+      limit,
+      totalCount,
+      totalPages: Math.max(1, Math.ceil(totalCount / limit))
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'getAdminWithdrawals');
+  }
+};
+
+// Super Admin: Approve & mark a manual-queue withdrawal as Paid (sends receipt email)
+export const approveAdminWithdrawal = async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const adminNote = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : '';
+    const transferRef = typeof req.body?.transferRef === 'string' ? req.body.transferRef.trim().slice(0, 100) : '';
+
+    const wd = await Withdrawal.findById(id);
+    if (!wd) {
+      return res.status(404).json({ success: false, message: 'Withdrawal record not found' });
+    }
+    if (wd.status !== 'pending_approval') {
+      return res.status(400).json({
+        success: false,
+        message: `Only pending-approval withdrawals can be marked as paid manually (current status: ${wd.status}).`
+      });
+    }
+
+    const ok = await finalizeWithdrawalSuccess(
+      req.app.get('socketio'),
+      wd.reference,
+      transferRef || `MANUAL_${Date.now()}`,
+      {
+        processedBy: req.userId,
+        adminNote: adminNote || 'Disbursed manually by Super Admin',
+        note: adminNote
+          ? `Approved and marked paid by Super Admin: ${adminNote}`
+          : 'Approved and marked paid by Super Admin'
+      }
+    );
+
+    if (!ok) {
+      return res.status(409).json({ success: false, message: 'This withdrawal was already processed.' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Withdrawal ${wd.reference} marked as completed! Receipt email dispatched to user.`
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'approveAdminWithdrawal');
+  }
+};
+
+// Super Admin: Reject a manual-queue withdrawal and atomically refund 100% to user's wallet
+export const rejectAdminWithdrawal = async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 300)
+      : 'Rejected by administrator';
+
+    const wd = await Withdrawal.findById(id);
+    if (!wd) {
+      return res.status(404).json({ success: false, message: 'Withdrawal record not found' });
+    }
+    if (wd.status !== 'pending_approval') {
+      return res.status(400).json({
+        success: false,
+        message: `Only pending-approval withdrawals can be rejected manually (current status: ${wd.status}).`
+      });
+    }
+
+    const ok = await refundFailedWithdrawal(
+      req.app.get('socketio'),
+      wd.reference,
+      reason,
+      'failed',
+      {
+        processedBy: req.userId,
+        adminNote: reason
+      }
+    );
+
+    if (!ok) {
+      return res.status(409).json({ success: false, message: 'This withdrawal was already processed.' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Withdrawal ${wd.reference} rejected and ₦${wd.amountRequested.toLocaleString()} refunded automatically to user's wallet.`
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'rejectAdminWithdrawal');
   }
 };

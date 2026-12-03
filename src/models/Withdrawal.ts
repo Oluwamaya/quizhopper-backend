@@ -1,6 +1,7 @@
 import { Schema, model, Document } from 'mongoose';
 
-export type WithdrawalStatus = 'processing' | 'completed' | 'failed' | 'reversed';
+export type WithdrawalStatus = 'pending_approval' | 'processing' | 'completed' | 'failed' | 'reversed';
+export type WithdrawalPayoutMode = 'auto_paystack' | 'manual_queue';
 
 export interface IWithdrawalStatusHistoryItem {
   status: WithdrawalStatus;
@@ -22,10 +23,13 @@ export interface IWithdrawal extends Document {
   accountNumber: string;
   accountName: string;
   recipientCode: string;
+  payoutMode?: WithdrawalPayoutMode;
   providerTransferCode?: string;
   providerStatus?: string;
   status: WithdrawalStatus;
   failureReason?: string;
+  processedBy?: Schema.Types.ObjectId;
+  adminNote?: string;
   ipAddress?: string;
   userAgent?: string;
   statusHistory: IWithdrawalStatusHistoryItem[];
@@ -36,7 +40,7 @@ export interface IWithdrawal extends Document {
 }
 
 const WithdrawalStatusHistorySchema = new Schema<IWithdrawalStatusHistoryItem>({
-  status: { type: String, enum: ['processing', 'completed', 'failed', 'reversed'], required: true },
+  status: { type: String, enum: ['pending_approval', 'processing', 'completed', 'failed', 'reversed'], required: true },
   at: { type: Date, default: Date.now },
   note: { type: String, maxlength: 400 }
 }, { _id: false });
@@ -55,15 +59,18 @@ const WithdrawalSchema = new Schema<IWithdrawal>({
   accountNumber: { type: String, required: true, maxlength: 20 },
   accountName: { type: String, required: true, maxlength: 120 },
   recipientCode: { type: String, required: true, maxlength: 120 },
+  payoutMode: { type: String, enum: ['auto_paystack', 'manual_queue'], default: 'auto_paystack' },
   providerTransferCode: { type: String, maxlength: 120 },
   providerStatus: { type: String, maxlength: 60 },
   status: {
     type: String,
-    enum: ['processing', 'completed', 'failed', 'reversed'],
+    enum: ['pending_approval', 'processing', 'completed', 'failed', 'reversed'],
     default: 'processing',
     index: true
   },
   failureReason: { type: String, maxlength: 400 },
+  processedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+  adminNote: { type: String, maxlength: 400 },
   ipAddress: { type: String, maxlength: 64 },
   userAgent: { type: String, maxlength: 300 },
   statusHistory: [WithdrawalStatusHistorySchema],

@@ -44,7 +44,7 @@ const getUserDailyWithdrawnNaira = async (userId: string): Promise<number> => {
     {
       $match: {
         user: new mongoose.Types.ObjectId(userId),
-        status: { $in: ['processing', 'completed'] },
+        status: { $in: ['pending_approval', 'processing', 'completed'] },
         createdAt: { $gte: since }
       }
     },
@@ -78,6 +78,7 @@ export const getWithdrawalConfig = async (req: AuthRequest, res: Response) => {
         minWithdrawalNaira: config.minWithdrawalNaira ?? 1000,
         maxWithdrawalNaira: config.maxWithdrawalNaira ?? 100000,
         dailyWithdrawalLimitNaira: dailyLimit,
+        withdrawalMode: config.withdrawalMode || 'auto_paystack',
         dailyUsedNaira: dailyUsed,
         dailyRemainingNaira: dailyRemaining,
         balance: user.balance || 0,
@@ -385,7 +386,7 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
     const [config, user, existingProcessing, dailyUsed] = await Promise.all([
       getGlobalConfig(),
       User.findById(userId).select('+transactionPinHash'),
-      Withdrawal.exists({ user: userId, status: 'processing' }),
+      Withdrawal.exists({ user: userId, status: { $in: ['pending_approval', 'processing'] } }),
       getUserDailyWithdrawnNaira(userId)
     ]);
 
@@ -494,7 +495,9 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Check 6: Confirm account name & Paystack transfer recipient
+    const withdrawalMode = config.withdrawalMode === 'manual_queue' ? 'manual_queue' : 'auto_paystack';
+
+    // Check 6: Confirm account name & (when in auto_paystack mode) Paystack transfer recipient
     const savedMatch = (user.savedBankAccounts || []).find(
       (a) => a.accountNumber === cleanAcct && a.bankCode === cleanBankCode
     );
@@ -502,24 +505,28 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
     let verifiedAccountName = savedMatch?.accountName || '';
     let recipientCode = savedMatch?.recipientCode || '';
 
-    if (!recipientCode) {
+    if (!verifiedAccountName || (withdrawalMode === 'auto_paystack' && (!recipientCode || recipientCode === 'MANUAL_QUEUE'))) {
       const resolved = await resolveBankAccount(cleanAcct, cleanBankCode);
       if (!resolved.ok) {
         return res.status(400).json({ success: false, message: resolved.message });
       }
       verifiedAccountName = resolved.accountName;
 
-      const createdRecipient = await createPaystackTransferRecipient({
-        name: verifiedAccountName,
-        accountNumber: cleanAcct,
-        bankCode: cleanBankCode
-      });
-      if (!createdRecipient.ok) {
-        return res.status(400).json({ success: false, message: createdRecipient.message });
+      if (withdrawalMode === 'auto_paystack') {
+        const createdRecipient = await createPaystackTransferRecipient({
+          name: verifiedAccountName,
+          accountNumber: cleanAcct,
+          bankCode: cleanBankCode
+        });
+        if (!createdRecipient.ok) {
+          return res.status(400).json({ success: false, message: createdRecipient.message });
+        }
+        recipientCode = createdRecipient.recipientCode;
+      } else {
+        recipientCode = recipientCode || 'MANUAL_QUEUE';
       }
-      recipientCode = createdRecipient.recipientCode;
 
-      if (saveAccount && (user.savedBankAccounts || []).length < MAX_SAVED_BANK_ACCOUNTS) {
+      if (saveAccount && !savedMatch && (user.savedBankAccounts || []).length < MAX_SAVED_BANK_ACCOUNTS) {
         await User.updateOne(
           { _id: user._id },
           {
@@ -529,7 +536,7 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
                 bankName: cleanBankName,
                 accountNumber: cleanAcct,
                 accountName: verifiedAccountName,
-                recipientCode,
+                ...(recipientCode && recipientCode !== 'MANUAL_QUEUE' ? { recipientCode } : {}),
                 createdAt: new Date()
               }
             }
@@ -538,13 +545,15 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    // Check 7: Paystack live merchant float check (before debiting user)
-    const floatCheck = await checkPaystackMerchantFloat(netAmount);
-    if (!floatCheck.ok) {
-      return res.status(503).json({
-        success: false,
-        message: floatCheck.message || 'Withdrawal service temporarily unavailable. Please try again shortly.'
-      });
+    // Check 7: Paystack live merchant float check (only when executing automatic Paystack transfers)
+    if (withdrawalMode === 'auto_paystack') {
+      const floatCheck = await checkPaystackMerchantFloat(netAmount);
+      if (!floatCheck.ok) {
+        return res.status(503).json({
+          success: false,
+          message: floatCheck.message || 'Withdrawal service temporarily unavailable. Please try again shortly.'
+        });
+      }
     }
 
     // Step 8: Atomic wallet debit with exact before/after balance snapshot
@@ -568,6 +577,7 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
     const ipAddress = getClientIp(req);
     const userAgent = String(req.headers['user-agent'] || '').slice(0, 300);
     const now = new Date();
+    const initialStatus = withdrawalMode === 'manual_queue' ? 'pending_approval' : 'processing';
 
     // Persist audit Withdrawal record + pending WalletTransaction
     const withdrawal = await Withdrawal.create({
@@ -584,15 +594,19 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
       bankName: cleanBankName,
       accountNumber: cleanAcct,
       accountName: verifiedAccountName,
-      recipientCode,
-      status: 'processing',
+      recipientCode: recipientCode || 'MANUAL_QUEUE',
+      payoutMode: withdrawalMode,
+      status: initialStatus,
       ipAddress,
       userAgent,
       statusHistory: [
         {
-          status: 'processing',
+          status: initialStatus,
           at: now,
-          note: `Wallet debited ₦${grossAmount.toLocaleString()} (Before: ₦${balanceBefore.toLocaleString()}, After: ₦${balanceAfter.toLocaleString()}). Net payout: ₦${netAmount.toLocaleString()} after ${feePercent}% fee.`
+          note:
+            withdrawalMode === 'manual_queue'
+              ? `Queued for Super Admin payout approval. Wallet debited ₦${grossAmount.toLocaleString()} (Net payout: ₦${netAmount.toLocaleString()} after ${feePercent}% fee).`
+              : `Wallet debited ₦${grossAmount.toLocaleString()} (Before: ₦${balanceBefore.toLocaleString()}, After: ₦${balanceAfter.toLocaleString()}). Net payout: ₦${netAmount.toLocaleString()} after ${feePercent}% fee.`
         }
       ]
     });
@@ -612,6 +626,7 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
       status: 'pending',
       metadata: {
         withdrawalId: String(withdrawal._id),
+        payoutMode: withdrawalMode,
         bankName: cleanBankName,
         accountNumber: `••••••${cleanAcct.slice(-4)}`,
         accountName: verifiedAccountName,
@@ -628,6 +643,30 @@ export const initiateWithdrawal = async (req: AuthRequest, res: Response) => {
       paidCoins: debitedUser.paidCoins,
       bonusCoins: debitedUser.bonusCoins
     });
+
+    // Manual Queue Mode: lock funds cleanly and notify user that Super Admin will disburse shortly
+    if (withdrawalMode === 'manual_queue') {
+      return res.status(200).json({
+        success: true,
+        message: `Withdrawal request submitted! ₦${netAmount.toLocaleString()} is queued for admin approval and bank transfer to ${cleanBankName} (${verifiedAccountName}).`,
+        withdrawal: {
+          id: String(withdrawal._id),
+          reference,
+          status: 'pending_approval',
+          payoutMode: 'manual_queue',
+          amountRequested: grossAmount,
+          feePercent,
+          feeAmount,
+          netAmount,
+          balanceBefore,
+          balanceAfter,
+          bankName: cleanBankName,
+          accountNumber: `••••••${cleanAcct.slice(-4)}`,
+          accountName: verifiedAccountName
+        },
+        balance: debitedUser.balance
+      });
+    }
 
     // Step 9: Initiate Paystack Transfer (deterministic idempotent reference)
     const transferRes = await initiatePaystackTransfer({

@@ -12,6 +12,7 @@ export interface IAppConfig extends Document {
   minWithdrawalNaira: number; // minimum withdrawal amount in Naira (e.g. 1000)
   maxWithdrawalNaira: number; // max single withdrawal amount in Naira (e.g. 100000)
   dailyWithdrawalLimitNaira: number; // max total withdrawal per user per 24h (e.g. 250000)
+  withdrawalMode: 'auto_paystack' | 'manual_queue'; // auto Paystack Transfers API vs Super Admin manual queue
   creatorRevenueSharePercent: number; // % of paid-coin entry value credited to Creator on finish (e.g. 70)
   creatorFreeGiveawayFeePercent: number; // % platform fee on 0-coin Creator prize rooms (e.g. 5)
   updatedAt: Date;
@@ -29,6 +30,7 @@ const AppConfigSchema = new Schema<IAppConfig>({
   minWithdrawalNaira: { type: Number, default: 1000 },
   maxWithdrawalNaira: { type: Number, default: 100000 },
   dailyWithdrawalLimitNaira: { type: Number, default: 250000 },
+  withdrawalMode: { type: String, enum: ['auto_paystack', 'manual_queue'], default: 'auto_paystack' },
   creatorRevenueSharePercent: { type: Number, default: 70 },
   creatorFreeGiveawayFeePercent: { type: Number, default: 5 },
   updatedAt: { type: Date, default: Date.now }

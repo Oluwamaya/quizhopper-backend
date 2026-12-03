@@ -7,7 +7,10 @@ import {
   getPlatformUserDetail,
   updateUserStatus,
   broadcastAnnouncement,
-  getAllTransactions
+  getAllTransactions,
+  getAdminWithdrawals,
+  approveAdminWithdrawal,
+  rejectAdminWithdrawal
 } from '../controllers/adminController';
 import { protect } from '../middlewares/authMiddleware';
 import { prizeHostProtect, superAdminProtect } from '../middlewares/adminMiddleware';
@@ -31,5 +34,8 @@ router.get('/users', getPlatformUsers);
 router.get('/user/:id', getPlatformUserDetail);
 router.post('/user/update', updateUserStatus);
 router.post('/broadcast', broadcastAnnouncement);
+router.get('/withdrawals', getAdminWithdrawals);
+router.post('/withdrawals/:id/approve', approveAdminWithdrawal);
+router.post('/withdrawals/:id/reject', rejectAdminWithdrawal);
 
 export default router;

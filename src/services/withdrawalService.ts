@@ -155,6 +155,76 @@ export const createPaystackTransferRecipient = async (params: {
   }
 };
 
+export interface PaystackMerchantBalanceInfo {
+  available: boolean;
+  balanceNaira: number | null;
+  mode: 'live' | 'test' | 'unconfigured';
+  currency: string;
+  fetchedAt: string;
+  note?: string;
+}
+
+// Live Paystack merchant balance check for Super Admin Treasury Dashboard
+export const getPaystackMerchantBalance = async (): Promise<PaystackMerchantBalanceInfo> => {
+  const fetchedAt = new Date().toISOString();
+  if (!env.PAYSTACK_SECRET_KEY) {
+    return {
+      available: false,
+      balanceNaira: null,
+      mode: 'unconfigured',
+      currency: 'NGN',
+      fetchedAt,
+      note: 'Paystack secret key is not configured.'
+    };
+  }
+
+  const mode: 'live' | 'test' = env.PAYSTACK_LIVE_MODE ? 'live' : 'test';
+  try {
+    const res = await fetch(`${PAYSTACK_BASE}/balance`, {
+      method: 'GET',
+      headers: getPaystackHeaders()
+    });
+    const data: any = await res.json();
+    if (data?.status && Array.isArray(data.data)) {
+      const ngnEntry = data.data.find((row: any) => String(row.currency || '').toUpperCase() === 'NGN');
+      if (ngnEntry && typeof ngnEntry.balance === 'number') {
+        return {
+          available: true,
+          balanceNaira: Number((ngnEntry.balance / 100).toFixed(2)),
+          mode,
+          currency: 'NGN',
+          fetchedAt
+        };
+      }
+      return {
+        available: true,
+        balanceNaira: 0,
+        mode,
+        currency: 'NGN',
+        fetchedAt
+      };
+    }
+    return {
+      available: false,
+      balanceNaira: null,
+      mode,
+      currency: 'NGN',
+      fetchedAt,
+      note: data?.message || 'Unable to read Paystack balance (check Registered Business status).'
+    };
+  } catch (err: any) {
+    console.error('[Paystack] getPaystackMerchantBalance error:', err?.message || err);
+    return {
+      available: false,
+      balanceNaira: null,
+      mode,
+      currency: 'NGN',
+      fetchedAt,
+      note: 'Could not reach Paystack API right now.'
+    };
+  }
+};
+
 // Pre-withdrawal merchant float check — ensures our Paystack NGN balance can
 // cover the transfer before initiating, avoiding failed payouts when float is low.
 export const checkPaystackMerchantFloat = async (
@@ -279,24 +349,31 @@ export const verifyPaystackTransfer = async (
   }
 };
 
-// Strictly idempotent completion handler (called from webhook, synchronous test success, or cron reconciliation)
+// Strictly idempotent completion handler (called from webhook, synchronous test success, manual approval, or cron reconciliation)
 export const finalizeWithdrawalSuccess = async (
   io: Server | undefined | null,
   reference: string,
-  transferCode?: string
+  transferCode?: string,
+  options?: { note?: string; processedBy?: string; adminNote?: string }
 ): Promise<boolean> => {
   const now = new Date();
   const updated = await Withdrawal.findOneAndUpdate(
-    { reference, status: 'processing' },
+    { reference, status: { $in: ['processing', 'pending_approval'] } },
     {
       $set: {
         status: 'completed',
         providerStatus: 'success',
         ...(transferCode ? { providerTransferCode: transferCode } : {}),
+        ...(options?.processedBy ? { processedBy: options.processedBy } : {}),
+        ...(options?.adminNote ? { adminNote: options.adminNote.slice(0, 380) } : {}),
         completedAt: now
       },
       $push: {
-        statusHistory: { status: 'completed', at: now, note: 'Bank transfer confirmed by Paystack' }
+        statusHistory: {
+          status: 'completed',
+          at: now,
+          note: options?.note || 'Bank transfer confirmed by Paystack'
+        }
       }
     },
     { new: true }
@@ -342,16 +419,19 @@ export const refundFailedWithdrawal = async (
   io: Server | undefined | null,
   reference: string,
   reason: string,
-  finalStatus: 'failed' | 'reversed' = 'failed'
+  finalStatus: 'failed' | 'reversed' = 'failed',
+  options?: { processedBy?: string; adminNote?: string }
 ): Promise<boolean> => {
   const now = new Date();
   const claimed = await Withdrawal.findOneAndUpdate(
-    { reference, status: 'processing' },
+    { reference, status: { $in: ['processing', 'pending_approval'] } },
     {
       $set: {
         status: finalStatus,
         providerStatus: finalStatus,
         failureReason: reason.slice(0, 380),
+        ...(options?.processedBy ? { processedBy: options.processedBy } : {}),
+        ...(options?.adminNote ? { adminNote: options.adminNote.slice(0, 380) } : {}),
         refundedAt: now
       },
       $push: {
