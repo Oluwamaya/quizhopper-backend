@@ -15,6 +15,10 @@ export interface IAppConfig extends Document {
   withdrawalMode: 'auto_paystack' | 'manual_queue'; // auto Paystack Transfers API vs Super Admin manual queue
   creatorRevenueSharePercent: number; // % of paid-coin entry value credited to Creator on finish (e.g. 70)
   creatorFreeGiveawayFeePercent: number; // % platform fee on 0-coin Creator prize rooms (e.g. 5)
+  soloDailyCustomAiLimit: number; // free custom AI solo quiz generations per user/IP per day (e.g. 5)
+  anthropicCreditBaselineUsd: number; // Super Admin synced starting credit balance in USD from Claude Console
+  anthropicCreditBaselineAt?: Date; // timestamp when credit baseline was synced
+  anthropicLowCreditAlertUsd: number; // warning threshold in USD (e.g. 5)
   updatedAt: Date;
 }
 
@@ -33,6 +37,10 @@ const AppConfigSchema = new Schema<IAppConfig>({
   withdrawalMode: { type: String, enum: ['auto_paystack', 'manual_queue'], default: 'auto_paystack' },
   creatorRevenueSharePercent: { type: Number, default: 70 },
   creatorFreeGiveawayFeePercent: { type: Number, default: 5 },
+  soloDailyCustomAiLimit: { type: Number, default: 5 },
+  anthropicCreditBaselineUsd: { type: Number, default: 0 },
+  anthropicCreditBaselineAt: { type: Date },
+  anthropicLowCreditAlertUsd: { type: Number, default: 5 },
   updatedAt: { type: Date, default: Date.now }
 });
 

@@ -10,7 +10,8 @@ import {
   getAllTransactions,
   getAdminWithdrawals,
   approveAdminWithdrawal,
-  rejectAdminWithdrawal
+  rejectAdminWithdrawal,
+  syncAnthropicCreditBaseline
 } from '../controllers/adminController';
 import { protect } from '../middlewares/authMiddleware';
 import { prizeHostProtect, superAdminProtect } from '../middlewares/adminMiddleware';
@@ -37,5 +38,6 @@ router.post('/broadcast', broadcastAnnouncement);
 router.get('/withdrawals', getAdminWithdrawals);
 router.post('/withdrawals/:id/approve', approveAdminWithdrawal);
 router.post('/withdrawals/:id/reject', rejectAdminWithdrawal);
+router.post('/anthropic/sync-credit', syncAnthropicCreditBaseline);
 
 export default router;

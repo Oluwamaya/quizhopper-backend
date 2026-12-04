@@ -28,6 +28,7 @@ import adminRoutes from './routes/adminRoutes';
 import supportRoutes from './routes/supportRoutes';
 import paystackRoutes from './routes/paystackRoutes';
 import walletRoutes from './routes/walletRoutes';
+import soloRoutes from './routes/soloRoutes';
 import jackpotRoutes from './routes/jackpotRoutes';
 import { getPublicPlatformConfig } from './controllers/adminController';
 
@@ -172,6 +173,7 @@ app.use('/api/support', supportRoutes);
 app.use('/api/wallet/paystack', paystackRoutes);
 app.use('/api/wallet', walletRoutes);
 app.use('/api/jackpot', jackpotRoutes);
+app.use('/api/solo', soloRoutes);
 
 // Health check endpoint
 app.get('/health', (req, res) => {
