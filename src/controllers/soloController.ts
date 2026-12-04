@@ -138,6 +138,9 @@ const buildAiOpponents = (count: number, skill: BotSkill) => {
 const getCustomQuotaCacheKey = (identity: string, dateKey: string) =>
   `solo:custom_ai:${dateKey}:${identity}`;
 
+const getGuestSampleCacheKey = (ip: string, dateKey: string) =>
+  `solo:guest_daily_sample:${dateKey}:${ip}`;
+
 const getCustomQuotaUsed = async (identity: string, dateKey: string): Promise<number> => {
   const raw = await getCache(getCustomQuotaCacheKey(identity, dateKey));
   return raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
@@ -174,15 +177,15 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
     const clientIp = getClientIp(req);
     const quotaIdentity = userId ? `u:${userId}` : `ip:${clientIp}`;
 
-    const [config, todayPacksCount, dailyLeaderboardRaw, customUsedToday] = await Promise.all([
+    const [config, todayPacksCount, dailyLeaderboardRaw, customUsedToday, guestIpSampleUsed, guestDailyAttemptsCount] = await Promise.all([
       getGlobalConfig(),
       DailyChallengePack.countDocuments({ dateKey: todayKey }),
       SoloAttempt.aggregate([
-        { $match: { mode: 'daily_challenge', dateKey: todayKey } },
+        { $match: { mode: 'daily_challenge', dateKey: todayKey, user: { $ne: null } } },
         { $sort: { score: -1, totalAnswerTimeMs: 1, createdAt: 1 } },
         {
           $group: {
-            _id: { $ifNull: ['$user', '$guestId'] },
+            _id: '$user',
             nickname: { $first: '$nickname' },
             avatar: { $first: '$avatar' },
             score: { $first: '$score' },
@@ -195,10 +198,15 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
         { $sort: { score: -1, totalAnswerTimeMs: 1 } },
         { $limit: 10 }
       ]),
-      getCustomQuotaUsed(quotaIdentity, todayKey)
+      userId ? getCustomQuotaUsed(quotaIdentity, todayKey) : Promise.resolve(0),
+      !userId ? getCache(getGuestSampleCacheKey(clientIp, todayKey)) : Promise.resolve(null),
+      !userId && guestId
+        ? SoloAttempt.countDocuments({ guestId, mode: 'daily_challenge' })
+        : Promise.resolve(0)
     ]);
 
     const dailyCustomLimit = Math.max(1, Number(config.soloDailyCustomAiLimit ?? 5));
+    const freeDailySampleUsed = !userId && (Boolean(guestIpSampleUsed) || guestDailyAttemptsCount >= 1);
 
     // Fetch personal stats if logged in or guestId provided
     const identityFilter: any = userId
@@ -290,7 +298,12 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
       customQuota: {
         dailyLimit: dailyCustomLimit,
         usedToday: customUsedToday,
-        remainingToday: Math.max(0, dailyCustomLimit - customUsedToday)
+        remainingToday: userId ? Math.max(0, dailyCustomLimit - customUsedToday) : 0
+      },
+      guestAccess: {
+        isGuest: !userId,
+        freeDailySampleUsed,
+        canPlayCustomAi: Boolean(userId)
       },
       personalBest,
       recentAttempts
@@ -333,14 +346,100 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
     const botSkill: BotSkill = VALID_BOT_SKILLS.includes(rawBotSkill) ? rawBotSkill : 'competitive';
     const guestId = typeof rawGuestId === 'string' ? rawGuestId.trim().slice(0, 80) : '';
     const todayKey = getLagosDateKey();
+    const clientIp = getClientIp(req);
+
+    // OPTION 1 GATE: Custom AI Topic generation strictly requires a signed-in free account
+    // (protects Anthropic API credits & drives real user signups).
+    if (mode !== 'daily_challenge' && !req.userId) {
+      return res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED_CUSTOM_AI',
+        message: 'Create a free Quiz Hopper account to unlock Custom AI quizzes, save your streak, and claim free signup coins!'
+      });
+    }
 
     // MODE A: Daily Challenge — 10 unique rotating AI packs/day, randomly assigned so players don't see identical questions!
     if (mode === 'daily_challenge') {
-      const identityFilter: any = req.userId
-        ? { user: new mongoose.Types.ObjectId(req.userId) }
-        : guestId
-          ? { guestId }
-          : null;
+      // Guest visitors get 1 free cached Daily Challenge taste, then must sign up free to keep playing
+      if (!req.userId) {
+        const [ipUsed, guestAttempts] = await Promise.all([
+          getCache(getGuestSampleCacheKey(clientIp, todayKey)),
+          guestId ? SoloAttempt.countDocuments({ guestId, mode: 'daily_challenge' }) : Promise.resolve(0)
+        ]);
+        if (Boolean(ipUsed) || guestAttempts >= 1) {
+          return res.status(401).json({
+            success: false,
+            code: 'GUEST_SAMPLE_USED',
+            message: 'You already played your 1 free Daily Challenge taste! Create a free account in 15 seconds to keep playing, save your streak & unlock Custom AI.'
+          });
+        }
+
+        // Reuse an already-cached Daily Challenge pack whenever available so guests cost $0 extra AI credit
+        const cachedPacks = await DailyChallengePack.find({ dateKey: todayKey }).lean();
+        let pack: any =
+          cachedPacks.length > 0
+            ? cachedPacks[Math.floor(Math.random() * cachedPacks.length)]
+            : null;
+        let fromCache = Boolean(pack);
+        const chosenSlot = pack ? pack.slot : 1;
+
+        if (!pack) {
+          const theme = pickDailySlotTheme(todayKey, 1);
+          const generated = await generateQuizQuestions({
+            topic: theme.topic,
+            description: theme.description,
+            numQuestions: 10,
+            difficulty: theme.difficulty,
+            mode: 'solo_fast',
+            includeExplanations: true,
+            usageFeature: 'daily_challenge'
+          });
+          try {
+            const created = await DailyChallengePack.create({
+              dateKey: todayKey,
+              slot: 1,
+              topic: theme.topic,
+              category: theme.category,
+              difficulty: theme.difficulty,
+              questions: generated
+            });
+            pack = created.toObject();
+          } catch (dupErr: any) {
+            if (dupErr?.code === 11000) {
+              pack = await DailyChallengePack.findOne({ dateKey: todayKey, slot: 1 }).lean();
+              fromCache = true;
+            } else {
+              throw dupErr;
+            }
+          }
+        }
+
+        if (!pack) {
+          return res.status(500).json({ success: false, message: 'Could not prepare Daily Challenge pack.' });
+        }
+
+        // Mark this guest IP's 1 free taste as used for today
+        await setCache(getGuestSampleCacheKey(clientIp, todayKey), '1', 36 * 60 * 60);
+
+        const bots = buildAiOpponents(botCount, botSkill);
+        return res.status(200).json({
+          success: true,
+          session: {
+            mode: 'daily_challenge',
+            dateKey: todayKey,
+            dailySlot: chosenSlot,
+            dailyPoolSize: DAILY_POOL_SIZE,
+            topic: pack.topic,
+            category: pack.category,
+            difficulty: pack.difficulty,
+            fromCache,
+            questions: sanitizeQuestionsForClient(pack.questions),
+            bots
+          }
+        });
+      }
+
+      const identityFilter: any = { user: new mongoose.Types.ObjectId(req.userId) };
 
       const playedSlotsRaw = identityFilter
         ? await SoloAttempt.distinct('dailySlot', {
