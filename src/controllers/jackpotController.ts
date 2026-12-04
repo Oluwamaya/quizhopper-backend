@@ -403,7 +403,9 @@ export const adminGenerateJackpotQuestions = async (req: AuthRequest, res: Respo
       topic: topic.trim(),
       description: typeof description === 'string' ? description.trim() : '',
       numQuestions: count,
-      difficulty: difficulty as QuizDifficulty
+      difficulty: difficulty as QuizDifficulty,
+      usageFeature: 'jackpot_quiz',
+      userId: req.userId
     });
 
     const timerOverride = Number(defaultTimeLimit);

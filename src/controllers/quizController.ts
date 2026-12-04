@@ -323,7 +323,9 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
         topic: trimmedTopic,
         description: trimmedDescription,
         numQuestions,
-        difficulty: difficulty as QuizDifficulty
+        difficulty: difficulty as QuizDifficulty,
+        usageFeature: 'host_quiz',
+        userId
       });
     } catch (genError: any) {
       // Never charge for a failed generation — refund immediately.

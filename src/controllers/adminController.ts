@@ -10,6 +10,7 @@ import { sendServerError } from '../middlewares/errorHandler';
 import { emitWalletUpdate } from '../utils/adminEvents';
 import { env } from '../config/env';
 import { sendPlatformAnnouncementEmail } from '../services/emailService';
+import { getAnthropicCreditSummary } from '../services/aiQuizService';
 
 // Escape regex metacharacters so user search input is always treated as a
 // literal substring — an unescaped pattern could both cause a NoSQL/ReDoS
@@ -24,6 +25,7 @@ export const serializePublicConfig = (config: IAppConfig) => ({
   coinPrice: config.coinPrice,
   signupCoinGift: config.signupCoinGift,
   aiGenerationCoinCost: config.aiGenerationCoinCost,
+  soloDailyCustomAiLimit: config.soloDailyCustomAiLimit ?? 5,
   updatedAt: config.updatedAt
 });
 
@@ -51,7 +53,15 @@ export const getAdminConfig = async (req: AuthRequest, res: Response) => {
 // Update global system configuration (commission rate, player limit)
 export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
   try {
-    const { freeTierLimit, extraPlayerCoinCost, coinPrice, quizPriceCoins, signupCoinGift, aiGenerationCoinCost } = req.body;
+    const {
+      freeTierLimit,
+      extraPlayerCoinCost,
+      coinPrice,
+      quizPriceCoins,
+      signupCoinGift,
+      aiGenerationCoinCost,
+      soloDailyCustomAiLimit
+    } = req.body;
     const config = await getGlobalConfig();
 
     if (freeTierLimit !== undefined) {
@@ -96,6 +106,14 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
       config.aiGenerationCoinCost = aiGenerationCoinCost;
     }
 
+    if (soloDailyCustomAiLimit !== undefined) {
+      const parsedLimit = Math.floor(Number(soloDailyCustomAiLimit));
+      if (!Number.isFinite(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        return res.status(400).json({ success: false, message: 'Solo daily custom AI quiz limit must be between 1 and 100' });
+      }
+      config.soloDailyCustomAiLimit = parsedLimit;
+    }
+
     config.updatedAt = new Date();
     await config.save();
 
@@ -129,7 +147,8 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
       totalJackpotPaidEntries,
       coinsAgg,
       depositAgg,
-      txnBreakdown
+      txnBreakdown,
+      anthropicSummary
     ] = await Promise.all([
       User.countDocuments(),
       Quiz.countDocuments({ isDefault: false }),
@@ -159,7 +178,8 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
             count: { $sum: 1 }
           }
         }
-      ])
+      ]),
+      getAnthropicCreditSummary()
     ]);
 
     const byType = new Map<string, { totalCoins: number; totalMoney: number; count: number }>();
@@ -222,7 +242,8 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
             cancelledRooms: jackpotCancelledRooms,
             totalPaidEntries: totalJackpotPaidEntries
           }
-        }
+        },
+        anthropic: anthropicSummary
       }
     });
   } catch (error: any) {
@@ -501,5 +522,43 @@ export const getAllTransactions = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     return sendServerError(res, error, 'getAllTransactions');
+  }
+};
+
+// Super Admin: Sync current Anthropic prepaid credit balance (USD) from Claude Console so
+// the platform automatically deducts every real API call's token cost in real time.
+export const syncAnthropicCreditBaseline = async (req: AuthRequest, res: Response) => {
+  try {
+    const { creditBalanceUsd, lowCreditAlertUsd } = req.body || {};
+    const parsedBal = Number(creditBalanceUsd);
+    if (!Number.isFinite(parsedBal) || parsedBal < 0 || parsedBal > 1000000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Credit balance must be a valid USD amount between $0 and $1,000,000.'
+      });
+    }
+
+    const config = await getGlobalConfig();
+    config.anthropicCreditBaselineUsd = Number(parsedBal.toFixed(4));
+    config.anthropicCreditBaselineAt = new Date();
+
+    if (lowCreditAlertUsd !== undefined) {
+      const parsedAlert = Number(lowCreditAlertUsd);
+      if (Number.isFinite(parsedAlert) && parsedAlert >= 0 && parsedAlert <= 100000) {
+        config.anthropicLowCreditAlertUsd = Number(parsedAlert.toFixed(2));
+      }
+    }
+
+    config.updatedAt = new Date();
+    await config.save();
+
+    const anthropic = await getAnthropicCreditSummary();
+    return res.status(200).json({
+      success: true,
+      message: `Anthropic credit baseline synced to $${parsedBal.toFixed(2)}. Future AI calls will deduct automatically.`,
+      anthropic
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'syncAnthropicCreditBaseline');
   }
 };

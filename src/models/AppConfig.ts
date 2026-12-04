@@ -8,6 +8,10 @@ export interface IAppConfig extends Document {
   quizPriceCoins: number; // default price of marketplace quizzes in coins (e.g. 5)
   signupCoinGift: number; // coins automatically granted to every new user on signup (e.g. 10)
   aiGenerationCoinCost: number; // coins charged per AI quiz generation (e.g. 5)
+  soloDailyCustomAiLimit: number; // free custom AI solo quiz generations per user/IP per day (e.g. 5)
+  anthropicCreditBaselineUsd: number; // Super Admin synced starting credit balance in USD from Claude Console
+  anthropicCreditBaselineAt?: Date; // timestamp when credit baseline was synced
+  anthropicLowCreditAlertUsd: number; // warning threshold in USD (e.g. 5)
   updatedAt: Date;
 }
 
@@ -19,6 +23,10 @@ const AppConfigSchema = new Schema<IAppConfig>({
   quizPriceCoins: { type: Number, default: 5 },
   signupCoinGift: { type: Number, default: 10 },
   aiGenerationCoinCost: { type: Number, default: 5 },
+  soloDailyCustomAiLimit: { type: Number, default: 5 },
+  anthropicCreditBaselineUsd: { type: Number, default: 0 },
+  anthropicCreditBaselineAt: { type: Date },
+  anthropicLowCreditAlertUsd: { type: Number, default: 5 },
   updatedAt: { type: Date, default: Date.now }
 });
 

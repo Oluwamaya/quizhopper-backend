@@ -7,7 +7,8 @@ import {
   getPlatformUserDetail,
   updateUserStatus,
   broadcastAnnouncement,
-  getAllTransactions
+  getAllTransactions,
+  syncAnthropicCreditBaseline
 } from '../controllers/adminController';
 import { protect } from '../middlewares/authMiddleware';
 import { adminProtect, superAdminProtect } from '../middlewares/adminMiddleware';
@@ -31,5 +32,6 @@ router.get('/users', getPlatformUsers);
 router.get('/user/:id', getPlatformUserDetail);
 router.post('/user/update', updateUserStatus);
 router.post('/broadcast', broadcastAnnouncement);
+router.post('/anthropic/sync-credit', syncAnthropicCreditBaseline);
 
 export default router;
