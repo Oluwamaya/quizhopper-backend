@@ -138,8 +138,23 @@ const buildAiOpponents = (count: number, skill: BotSkill) => {
 const getCustomQuotaCacheKey = (identity: string, dateKey: string) =>
   `solo:custom_ai:${dateKey}:${identity}`;
 
-const getGuestSampleCacheKey = (ip: string, dateKey: string) =>
-  `solo:guest_daily_sample:${dateKey}:${ip}`;
+const getGuestIpSampleCountKey = (ip: string, dateKey: string) =>
+  `solo:guest_ip_samples:${dateKey}:${ip}`;
+
+// Generous per-IP daily safety cap for shared Wi-Fi / Nigerian mobile CGNAT networks.
+// Individual devices are gated strictly at 1 free taste via their persistent guestId.
+const MAX_GUEST_SAMPLES_PER_IP_PER_DAY = 15;
+
+const getGuestIpSampleCount = async (ip: string, dateKey: string): Promise<number> => {
+  const raw = await getCache(getGuestIpSampleCountKey(ip, dateKey));
+  return raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
+};
+
+const incrementGuestIpSampleCount = async (ip: string, dateKey: string): Promise<number> => {
+  const next = (await getGuestIpSampleCount(ip, dateKey)) + 1;
+  await setCache(getGuestIpSampleCountKey(ip, dateKey), String(next), 36 * 60 * 60);
+  return next;
+};
 
 const getCustomQuotaUsed = async (identity: string, dateKey: string): Promise<number> => {
   const raw = await getCache(getCustomQuotaCacheKey(identity, dateKey));
@@ -177,7 +192,7 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
     const clientIp = getClientIp(req);
     const quotaIdentity = userId ? `u:${userId}` : `ip:${clientIp}`;
 
-    const [config, todayPacksCount, dailyLeaderboardRaw, customUsedToday, guestIpSampleUsed, guestDailyAttemptsCount] = await Promise.all([
+    const [config, todayPacksCount, dailyLeaderboardRaw, customUsedToday, guestIpSampleCount, guestDailyAttemptsCount] = await Promise.all([
       getGlobalConfig(),
       DailyChallengePack.countDocuments({ dateKey: todayKey }),
       SoloAttempt.aggregate([
@@ -199,14 +214,15 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
         { $limit: 10 }
       ]),
       userId ? getCustomQuotaUsed(quotaIdentity, todayKey) : Promise.resolve(0),
-      !userId ? getCache(getGuestSampleCacheKey(clientIp, todayKey)) : Promise.resolve(null),
+      !userId ? getGuestIpSampleCount(clientIp, todayKey) : Promise.resolve(0),
       !userId && guestId
         ? SoloAttempt.countDocuments({ guestId, mode: 'daily_challenge' })
         : Promise.resolve(0)
     ]);
 
     const dailyCustomLimit = Math.max(1, Number(config.soloDailyCustomAiLimit ?? 5));
-    const freeDailySampleUsed = !userId && (Boolean(guestIpSampleUsed) || guestDailyAttemptsCount >= 1);
+    const freeDailySampleUsed =
+      !userId && (guestDailyAttemptsCount >= 1 || guestIpSampleCount >= MAX_GUEST_SAMPLES_PER_IP_PER_DAY);
 
     // Fetch personal stats if logged in or guestId provided
     const identityFilter: any = userId
@@ -360,13 +376,13 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
 
     // MODE A: Daily Challenge — 10 unique rotating AI packs/day, randomly assigned so players don't see identical questions!
     if (mode === 'daily_challenge') {
-      // Guest visitors get 1 free cached Daily Challenge taste, then must sign up free to keep playing
+      // Guest visitors get 1 free cached Daily Challenge taste per device (guestId), then must sign up free to keep playing
       if (!req.userId) {
-        const [ipUsed, guestAttempts] = await Promise.all([
-          getCache(getGuestSampleCacheKey(clientIp, todayKey)),
+        const [ipCount, guestAttempts] = await Promise.all([
+          getGuestIpSampleCount(clientIp, todayKey),
           guestId ? SoloAttempt.countDocuments({ guestId, mode: 'daily_challenge' }) : Promise.resolve(0)
         ]);
-        if (Boolean(ipUsed) || guestAttempts >= 1) {
+        if (guestAttempts >= 1 || ipCount >= MAX_GUEST_SAMPLES_PER_IP_PER_DAY) {
           return res.status(401).json({
             success: false,
             code: 'GUEST_SAMPLE_USED',
@@ -418,8 +434,8 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
           return res.status(500).json({ success: false, message: 'Could not prepare Daily Challenge pack.' });
         }
 
-        // Mark this guest IP's 1 free taste as used for today
-        await setCache(getGuestSampleCacheKey(clientIp, todayKey), '1', 36 * 60 * 60);
+        // Increment generous per-IP daily safety counter (individual device is enforced by guestId attempt record)
+        await incrementGuestIpSampleCount(clientIp, todayKey);
 
         const bots = buildAiOpponents(botCount, botSkill);
         return res.status(200).json({
