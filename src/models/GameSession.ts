@@ -196,6 +196,7 @@ GameSessionSchema.index({ host: 1, state: 1, finishedAt: -1 });
 // unindexed scan here gets proportionally slower over the app's lifetime
 // even though the actual non-finished result set stays small.
 GameSessionSchema.index({ state: 1 });
+GameSessionSchema.index({ isJackpot: 1, state: 1, 'jackpot.scheduledAt': 1 });
 
 // Covers live Jackpot card queries and admin Jackpot room listings.
 GameSessionSchema.index({ isJackpot: 1, state: 1, createdAt: -1 });

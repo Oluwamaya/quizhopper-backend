@@ -25,6 +25,17 @@ const BLOCKED_BOT_PATTERN = new RegExp(
     'Applebot-Extended',
     'YouBot',
     'Omgilibot',
+    'DuckAssistBot',
+    'MistralAI-User',
+    'Firecrawl',
+    'Jina',
+    'Apify',
+    'ScraperAPI',
+    'Playwright',
+    'Puppeteer',
+    'HeadlessChrome',
+    'Selenium',
+    'PhantomJS',
     'Scrapy',
     'HTTrack',
     'WebCopier',
@@ -32,7 +43,10 @@ const BLOCKED_BOT_PATTERN = new RegExp(
     'Offline Explorer',
     'Teleport Pro',
     'WebZIP',
-    'wget'
+    'wget',
+    'curl/',
+    'python-requests',
+    'Go-http-client'
   ].join('|'),
   'i'
 );
@@ -62,7 +76,13 @@ export const apiHardeningHeaders = (req: Request, res: Response, next: NextFunct
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 
   // Sensitive endpoints must never be cached by proxies or shared browsers
-  if (req.path.startsWith('/api/auth') || req.path.startsWith('/api/admin') || req.path.startsWith('/api/wallet')) {
+  if (
+    req.path.startsWith('/api/auth') ||
+    req.path.startsWith('/api/admin') ||
+    req.path.startsWith('/api/wallet') ||
+    req.path.startsWith('/api/solo') ||
+    req.path.startsWith('/api/jackpot/my')
+  ) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
   }

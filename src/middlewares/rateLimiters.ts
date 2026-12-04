@@ -66,3 +66,11 @@ export const aiGenerationLimiter = rateLimit({
   legacyHeaders: false,
   message: { success: false, message: 'Too many AI generation requests. Please try again later.' }
 });
+
+export const pushTestLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 6,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many test push notifications. Please wait a few minutes.' }
+});

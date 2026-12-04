@@ -132,5 +132,7 @@ const UserSchema = new Schema<IUser>({
 
 // Covers active non-admin player lookup for Jackpot event announcements
 UserSchema.index({ status: 1, isAdmin: 1, isSuperAdmin: 1 });
+// Covers 6 PM Daily Challenge push scheduler lookup
+UserSchema.index({ status: 1, lastDailyPushDateKey: 1 });
 
 export const User = model<IUser>('User', UserSchema);
