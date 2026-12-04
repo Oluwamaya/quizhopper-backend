@@ -9,6 +9,12 @@ export interface IPushSubscription {
   };
 }
 
+export interface IPushPreferences {
+  dailyChallenge: boolean;
+  jackpotAlerts: boolean;
+  announcements: boolean;
+}
+
 export type UserStatus = 'pending' | 'active' | 'suspended';
 
 export interface ISavedBankAccount {
@@ -54,6 +60,8 @@ export interface IUser extends Document {
   pinLockedUntil?: Date;
   savedBankAccounts: ISavedBankAccount[];
   pushSubscriptions: IPushSubscription[];
+  pushPreferences?: IPushPreferences;
+  lastDailyPushDateKey?: string;
   createdAt: Date;
 }
 
@@ -113,6 +121,12 @@ const UserSchema = new Schema<IUser>({
   pinLockedUntil: { type: Date },
   savedBankAccounts: [SavedBankAccountSchema],
   pushSubscriptions: [PushSubscriptionSchema],
+  pushPreferences: {
+    dailyChallenge: { type: Boolean, default: true },
+    jackpotAlerts: { type: Boolean, default: true },
+    announcements: { type: Boolean, default: true }
+  },
+  lastDailyPushDateKey: { type: String, maxlength: 16 },
   createdAt: { type: Date, default: Date.now }
 });
 

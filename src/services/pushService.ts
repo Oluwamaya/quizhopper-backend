@@ -1,18 +1,20 @@
 import webpush from 'web-push';
-import { User } from '../models/User';
+import mongoose from 'mongoose';
+import { User, IPushPreferences } from '../models/User';
+import { GameSession } from '../models/GameSession';
+import { JackpotEntry } from '../models/JackpotEntry';
+import { SoloAttempt } from '../models/SoloModels';
 import { env } from '../config/env';
 
 const VAPID_PUBLIC_KEY = env.VAPID_PUBLIC_KEY;
 const VAPID_PRIVATE_KEY = env.VAPID_PRIVATE_KEY;
 const VAPID_EMAIL = env.VAPID_EMAIL;
 
+const pushConfigured = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY);
+
 // Initialize web-push if keys are provided
-if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
-  webpush.setVapidDetails(
-    VAPID_EMAIL,
-    VAPID_PUBLIC_KEY,
-    VAPID_PRIVATE_KEY
-  );
+if (pushConfigured) {
+  webpush.setVapidDetails(VAPID_EMAIL, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
   console.log('Web Push service configured successfully!');
 } else {
   console.warn(
@@ -20,80 +22,487 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   );
 }
 
-// Register a push subscription for a user
-export const registerSubscription = async (userId: string, subscription: any) => {
-  try {
-    const user = await User.findById(userId);
-    if (!user) throw new Error('User not found');
+export type PushCategory = 'dailyChallenge' | 'jackpotAlerts' | 'announcements';
 
-    // Prevent duplicate subscriptions
-    const exists = user.pushSubscriptions.some(sub => sub.endpoint === subscription.endpoint);
-    if (!exists) {
-      user.pushSubscriptions.push(subscription);
-      await user.save();
-    }
-    return { success: true };
-  } catch (err: any) {
-    console.error('Error saving subscription:', err);
-    throw err;
+export interface PushPayload {
+  title: string;
+  body: string;
+  url?: string;
+  tag?: string;
+  renotify?: boolean;
+  requireInteraction?: boolean;
+}
+
+export const isPushConfigured = (): boolean => pushConfigured;
+
+const normalizePrefs = (prefs?: Partial<IPushPreferences> | null): IPushPreferences => ({
+  dailyChallenge: prefs?.dailyChallenge !== false,
+  jackpotAlerts: prefs?.jackpotAlerts !== false,
+  announcements: prefs?.announcements !== false
+});
+
+const getLagosClock = (date = new Date()): { dateKey: string; yesterdayKey: string; hour: number } => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Lagos',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    hour12: false
+  }).formatToParts(date);
+
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
   }
+  const dateKey = `${map.year}-${map.month}-${map.day}`;
+  const hour = Number(map.hour) % 24;
+
+  const yDate = new Date(`${dateKey}T12:00:00Z`);
+  yDate.setUTCDate(yDate.getUTCDate() - 1);
+  const yesterdayKey = yDate.toISOString().slice(0, 10);
+
+  return { dateKey, yesterdayKey, hour };
 };
 
-// Send a push notification to a specific user across all their registered browser subscriptions
-export const sendPushNotification = async (userId: string, payload: { title: string; body: string; url?: string }) => {
+// Register / upsert a Web Push subscription for a user
+export const registerSubscription = async (
+  userId: string,
+  subscription: any,
+  preferences?: Partial<IPushPreferences>
+) => {
+  if (!subscription || !subscription.endpoint || !subscription.keys?.auth || !subscription.keys?.p256dh) {
+    throw new Error('Invalid push subscription payload');
+  }
+
+  const user = await User.findById(userId);
+  if (!user) throw new Error('User not found');
+
+  const existingIdx = user.pushSubscriptions.findIndex((sub) => sub.endpoint === subscription.endpoint);
+  const cleanSub = {
+    endpoint: String(subscription.endpoint),
+    expirationTime: subscription.expirationTime ?? null,
+    keys: {
+      auth: String(subscription.keys.auth),
+      p256dh: String(subscription.keys.p256dh)
+    }
+  };
+
+  if (existingIdx >= 0) {
+    user.pushSubscriptions[existingIdx] = cleanSub;
+  } else {
+    // Keep at most 8 most recent devices per account
+    if (user.pushSubscriptions.length >= 8) {
+      user.pushSubscriptions.shift();
+    }
+    user.pushSubscriptions.push(cleanSub);
+  }
+
+  if (preferences) {
+    const current = normalizePrefs(user.pushPreferences);
+    user.pushPreferences = {
+      dailyChallenge: preferences.dailyChallenge !== undefined ? Boolean(preferences.dailyChallenge) : current.dailyChallenge,
+      jackpotAlerts: preferences.jackpotAlerts !== undefined ? Boolean(preferences.jackpotAlerts) : current.jackpotAlerts,
+      announcements: preferences.announcements !== undefined ? Boolean(preferences.announcements) : current.announcements
+    };
+  } else if (!user.pushPreferences) {
+    user.pushPreferences = normalizePrefs();
+  }
+
+  await user.save();
+  return {
+    success: true,
+    deviceCount: user.pushSubscriptions.length,
+    preferences: normalizePrefs(user.pushPreferences)
+  };
+};
+
+// Unregister a specific device endpoint (or all devices if endpoint omitted)
+export const unregisterSubscription = async (userId: string, endpoint?: string) => {
+  if (endpoint) {
+    await User.updateOne(
+      { _id: userId },
+      { $pull: { pushSubscriptions: { endpoint } } }
+    );
+  } else {
+    await User.updateOne(
+      { _id: userId },
+      { $set: { pushSubscriptions: [] } }
+    );
+  }
+  const user = await User.findById(userId).select('pushSubscriptions pushPreferences').lean();
+  return {
+    success: true,
+    deviceCount: user?.pushSubscriptions?.length || 0,
+    preferences: normalizePrefs(user?.pushPreferences)
+  };
+};
+
+// Read push subscription status & preferences for current user
+export const getPushStatus = async (userId: string) => {
+  const user = await User.findById(userId).select('pushSubscriptions pushPreferences').lean();
+  const deviceCount = user?.pushSubscriptions?.length || 0;
+  return {
+    configured: pushConfigured,
+    subscribed: deviceCount > 0,
+    deviceCount,
+    preferences: normalizePrefs(user?.pushPreferences)
+  };
+};
+
+// Update notification topic preferences
+export const updatePushPreferences = async (userId: string, partial: Partial<IPushPreferences>) => {
+  const user = await User.findById(userId).select('pushSubscriptions pushPreferences');
+  if (!user) throw new Error('User not found');
+
+  const current = normalizePrefs(user.pushPreferences);
+  user.pushPreferences = {
+    dailyChallenge: partial.dailyChallenge !== undefined ? Boolean(partial.dailyChallenge) : current.dailyChallenge,
+    jackpotAlerts: partial.jackpotAlerts !== undefined ? Boolean(partial.jackpotAlerts) : current.jackpotAlerts,
+    announcements: partial.announcements !== undefined ? Boolean(partial.announcements) : current.announcements
+  };
+  await user.save();
+
+  return {
+    configured: pushConfigured,
+    subscribed: user.pushSubscriptions.length > 0,
+    deviceCount: user.pushSubscriptions.length,
+    preferences: normalizePrefs(user.pushPreferences)
+  };
+};
+
+// Send a push notification to a specific user across all their registered browser/PWA devices
+export const sendPushNotification = async (
+  userId: string,
+  payload: PushPayload,
+  category?: PushCategory
+): Promise<{ sent: number; failed: number }> => {
+  if (!pushConfigured) return { sent: 0, failed: 0 };
+
   try {
-    const user = await User.findById(userId);
-    if (!user || user.pushSubscriptions.length === 0) return;
+    const user = await User.findById(userId)
+      .select('pushSubscriptions pushPreferences status')
+      .lean();
+
+    if (!user || user.status === 'suspended' || !user.pushSubscriptions?.length) {
+      return { sent: 0, failed: 0 };
+    }
+
+    if (category) {
+      const prefs = normalizePrefs(user.pushPreferences);
+      if (!prefs[category]) {
+        return { sent: 0, failed: 0 };
+      }
+    }
 
     const notificationPayload = JSON.stringify({
       notification: {
         title: payload.title,
         body: payload.body,
-        icon: '/images/log.jpg',
-        badge: '/images/log.jpg',
+        icon: '/images/icon-192-any.png',
+        badge: '/images/icon-192-any.png',
+        tag: payload.tag || 'quizhopper-alert',
+        renotify: Boolean(payload.renotify),
+        requireInteraction: Boolean(payload.requireInteraction),
         data: {
           url: payload.url || '/'
         }
       }
     });
 
-    const failedSubscriptions: string[] = [];
+    const deadEndpoints: string[] = [];
+    let sent = 0;
+    let failed = 0;
 
-    // Send push to all browser connections for this user
-    const sendPromises = user.pushSubscriptions.map(async (sub) => {
-      try {
-        // Cast to web-push push subscription format
-        await webpush.sendNotification(
-          {
-            endpoint: sub.endpoint,
-            keys: {
-              auth: sub.keys.auth,
-              p256dh: sub.keys.p256dh
-            }
-          },
-          notificationPayload
-        );
-      } catch (err: any) {
-        // If subscription is expired (410) or invalid (404), mark for pruning
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          failedSubscriptions.push(sub.endpoint);
-        } else {
-          console.error('Error sending push to endpoint:', sub.endpoint, err);
+    await Promise.all(
+      user.pushSubscriptions.map(async (sub) => {
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: sub.endpoint,
+              keys: {
+                auth: sub.keys.auth,
+                p256dh: sub.keys.p256dh
+              }
+            },
+            notificationPayload,
+            { TTL: 60 * 60 * 6 } // 6-hour delivery window for offline phones
+          );
+          sent += 1;
+        } catch (err: any) {
+          failed += 1;
+          if (err?.statusCode === 410 || err?.statusCode === 404) {
+            deadEndpoints.push(sub.endpoint);
+          } else {
+            console.error('[Push] Delivery failed for endpoint:', sub.endpoint?.slice(0, 60), err?.statusCode || err?.message);
+          }
         }
+      })
+    );
+
+    if (deadEndpoints.length > 0) {
+      await User.updateOne(
+        { _id: userId },
+        { $pull: { pushSubscriptions: { endpoint: { $in: deadEndpoints } } } }
+      ).catch(() => {});
+    }
+
+    return { sent, failed };
+  } catch (err) {
+    console.error('[Push] Error in sendPushNotification:', err);
+    return { sent: 0, failed: 1 };
+  }
+};
+
+// Send push notifications in controlled batches to a list of user IDs
+export const sendPushToUsers = async (
+  userIds: string[],
+  payload: PushPayload,
+  category?: PushCategory
+): Promise<{ sent: number; failed: number }> => {
+  if (!pushConfigured || userIds.length === 0) return { sent: 0, failed: 0 };
+
+  const uniqueIds = Array.from(new Set(userIds.map(String).filter(Boolean)));
+  let totalSent = 0;
+  let totalFailed = 0;
+  const BATCH_SIZE = 20;
+
+  for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
+    const batch = uniqueIds.slice(i, i + BATCH_SIZE);
+    const results = await Promise.allSettled(
+      batch.map((uid) => sendPushNotification(uid, payload, category))
+    );
+    for (const r of results) {
+      if (r.status === 'fulfilled') {
+        totalSent += r.value.sent;
+        totalFailed += r.value.failed;
       }
+    }
+  }
+
+  return { sent: totalSent, failed: totalFailed };
+};
+
+// Broadcast a push notification to all subscribed active users opted into a category
+export const sendPushToAllSubscribed = async (
+  payload: PushPayload,
+  category: PushCategory,
+  options?: { excludeAdmins?: boolean }
+): Promise<{ recipientUsers: number; sent: number }> => {
+  if (!pushConfigured) return { recipientUsers: 0, sent: 0 };
+
+  const filter: any = {
+    status: 'active',
+    'pushSubscriptions.0': { $exists: true },
+    [`pushPreferences.${category}`]: { $ne: false }
+  };
+
+  if (options?.excludeAdmins) {
+    filter.isAdmin = { $ne: true };
+    filter.isSuperAdmin = { $ne: true };
+  }
+
+  const users = await User.find(filter).select('_id').lean();
+  const ids = users.map((u) => String(u._id));
+  if (ids.length === 0) return { recipientUsers: 0, sent: 0 };
+
+  const { sent } = await sendPushToUsers(ids, payload, category);
+  return { recipientUsers: ids.length, sent };
+};
+
+// Notify all paid seat-holders of a Jackpot room (15-min reminder or Live Now kickoff)
+export const notifyJackpotSeatHolders = async (
+  sessionId: string,
+  payload: PushPayload
+): Promise<{ seatHolders: number; sent: number }> => {
+  if (!pushConfigured) return { seatHolders: 0, sent: 0 };
+
+  const entries = await JackpotEntry.find({
+    session: new mongoose.Types.ObjectId(sessionId),
+    status: 'paid'
+  })
+    .select('user')
+    .lean();
+
+  const userIds = entries.map((e) => String(e.user));
+  if (userIds.length === 0) return { seatHolders: 0, sent: 0 };
+
+  const { sent } = await sendPushToUsers(userIds, payload, 'jackpotAlerts');
+  return { seatHolders: userIds.length, sent };
+};
+
+// ============================================================================
+// Automated Background Push Scheduler (60s tick)
+//   1) Reserved Jackpot Seat 15-Minute Kickoff Countdown Reminder
+//   2) Daily Challenge & Streak-Saver Reminder (6:00 PM Africa/Lagos)
+// ============================================================================
+let pushSchedulerStarted = false;
+let pushTickRunning = false;
+
+const runJackpotCountdownPushes = async () => {
+  const now = new Date();
+  const windowEnd = new Date(now.getTime() + 15 * 60 * 1000);
+  const windowStart = new Date(now.getTime() - 2 * 60 * 1000);
+
+  const upcomingSessions = await GameSession.find({
+    isJackpot: true,
+    state: 'LOBBY',
+    'jackpot.scheduledAt': { $gte: windowStart, $lte: windowEnd },
+    'jackpot.reminder15mPushSent': { $ne: true }
+  })
+    .select('_id gamePin jackpot.title jackpot.prizeLabel jackpot.scheduledAt')
+    .lean();
+
+  for (const session of upcomingSessions) {
+    // Atomic claim prevents duplicate notifications across restarts/instances
+    const claimed = await GameSession.findOneAndUpdate(
+      { _id: session._id, 'jackpot.reminder15mPushSent': { $ne: true } },
+      { $set: { 'jackpot.reminder15mPushSent': true } },
+      { new: true }
+    ).lean();
+
+    if (!claimed) continue;
+
+    const scheduledMs = session.jackpot?.scheduledAt
+      ? new Date(session.jackpot.scheduledAt).getTime()
+      : now.getTime();
+    const minsLeft = Math.max(1, Math.round((scheduledMs - now.getTime()) / 60000));
+    const title = session.jackpot?.title || 'Live Jackpot Arena';
+
+    const result = await notifyJackpotSeatHolders(String(session._id), {
+      title: `⏰ ${minsLeft} min to Kickoff — ${title}`,
+      body: `Your reserved Jackpot seat starts soon! Tap to enter lobby PIN ${session.gamePin}.`,
+      url: `/join/jackpot/${session.gamePin}`,
+      tag: `jackpot-15m-${session.gamePin}`,
+      renotify: true,
+      requireInteraction: true
     });
 
-    await Promise.all(sendPromises);
-
-    // Prune dead subscriptions
-    if (failedSubscriptions.length > 0) {
-      user.pushSubscriptions = user.pushSubscriptions.filter(
-        sub => !failedSubscriptions.includes(sub.endpoint)
+    if (result.seatHolders > 0) {
+      console.log(
+        `[PushScheduler] 15-min Jackpot reminder sent for PIN ${session.gamePin}: ${result.sent} device(s) across ${result.seatHolders} seat holder(s).`
       );
-      await user.save();
-      console.log(`Pruned ${failedSubscriptions.length} dead push subscriptions for user ${userId}`);
     }
-  } catch (err) {
-    console.error('Error in sendPushNotification service:', err);
   }
+};
+
+const runDailyChallengeReminderPushes = async () => {
+  const { dateKey, yesterdayKey, hour } = getLagosClock();
+
+  // Send once daily starting at 6:00 PM Africa/Lagos (18:00–21:59 WAT)
+  if (hour < 18 || hour >= 22) return;
+
+  const candidates = await User.find({
+    status: 'active',
+    'pushSubscriptions.0': { $exists: true },
+    'pushPreferences.dailyChallenge': { $ne: false },
+    lastDailyPushDateKey: { $ne: dateKey }
+  })
+    .select('_id displayName')
+    .limit(100)
+    .lean();
+
+  if (candidates.length === 0) return;
+
+  const candidateIds = candidates.map((u) => u._id);
+
+  // Atomically mark this batch as processed for today so overlapping ticks never double-send
+  await User.updateMany(
+    { _id: { $in: candidateIds }, lastDailyPushDateKey: { $ne: dateKey } },
+    { $set: { lastDailyPushDateKey: dateKey } }
+  );
+
+  // Check who already played today's Daily Challenge (skip them!) & who has an active streak from yesterday
+  const [playedTodayIds, playedYesterdayIds] = await Promise.all([
+    SoloAttempt.distinct('user', {
+      user: { $in: candidateIds },
+      mode: 'daily_challenge',
+      dateKey
+    }),
+    SoloAttempt.distinct('user', {
+      user: { $in: candidateIds },
+      mode: 'daily_challenge',
+      dateKey: yesterdayKey
+    })
+  ]);
+
+  const playedTodaySet = new Set(playedTodayIds.map(String));
+  const streakAtRiskSet = new Set(playedYesterdayIds.map(String));
+
+  const streakUsers: string[] = [];
+  const regularUsers: string[] = [];
+
+  for (const u of candidates) {
+    const uid = String(u._id);
+    if (playedTodaySet.has(uid)) continue;
+    if (streakAtRiskSet.has(uid)) {
+      streakUsers.push(uid);
+    } else {
+      regularUsers.push(uid);
+    }
+  }
+
+  if (streakUsers.length > 0) {
+    await sendPushToUsers(
+      streakUsers,
+      {
+        title: '🔥 Protect Your Daily Streak!',
+        body: 'You haven’t played today’s Daily Challenge yet — tap to play 1 of today’s 10 fresh AI quizzes!',
+        url: '/solo',
+        tag: `daily-challenge-${dateKey}`,
+        renotify: false
+      },
+      'dailyChallenge'
+    );
+  }
+
+  if (regularUsers.length > 0) {
+    await sendPushToUsers(
+      regularUsers,
+      {
+        title: '✨ Today’s 10 Daily AI Quizzes Are Live!',
+        body: 'Test your speed solo or race AI Opponents & climb Today’s Top Players.',
+        url: '/solo',
+        tag: `daily-challenge-${dateKey}`,
+        renotify: false
+      },
+      'dailyChallenge'
+    );
+  }
+
+  const totalNotified = streakUsers.length + regularUsers.length;
+  if (totalNotified > 0) {
+    console.log(
+      `[PushScheduler] Daily Challenge reminder (${dateKey}): ${streakUsers.length} streak-saver + ${regularUsers.length} regular.`
+    );
+  }
+};
+
+export const startPushNotificationScheduler = () => {
+  if (pushSchedulerStarted) return;
+  pushSchedulerStarted = true;
+
+  if (!pushConfigured) {
+    console.log('[PushScheduler] Skipping scheduler — VAPID keys not configured.');
+    return;
+  }
+
+  console.log('[PushScheduler] Initialized (60s scan for 15-min Jackpot Seat alerts & 6 PM WAT Daily Challenge reminders).');
+
+  const tick = async () => {
+    if (pushTickRunning) return;
+    pushTickRunning = true;
+    try {
+      await runJackpotCountdownPushes();
+      await runDailyChallengeReminderPushes();
+    } catch (err) {
+      console.error('[PushScheduler] Tick error:', err);
+    } finally {
+      pushTickRunning = false;
+    }
+  };
+
+  // Run first scan 15s after boot, then every 60 seconds
+  setTimeout(() => void tick(), 15000).unref();
+  setInterval(() => void tick(), 60 * 1000).unref();
 };

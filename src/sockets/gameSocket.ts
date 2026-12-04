@@ -23,6 +23,7 @@ import {
   refundSingleJackpotEntry,
   settleEscrowedRoomPayouts
 } from '../services/jackpotService';
+import { notifyJackpotSeatHolders } from '../services/pushService';
 
 const JWT_SECRET = env.JWT_SECRET;
 
@@ -633,6 +634,9 @@ export const setupGameSockets = (io: Server) => {
         if (session.isJackpot && session.randomizedQuestions) {
           startUpdate.randomizedQuestions = session.randomizedQuestions;
         }
+        if (session.isJackpot) {
+          startUpdate['jackpot.livePushSent'] = true;
+        }
 
         // Update database in background
         GameSession.findByIdAndUpdate(session._id, startUpdate)
@@ -642,6 +646,15 @@ export const setupGameSockets = (io: Server) => {
 
         if (session.isJackpot) {
           emitJackpotLiveUpdate(io);
+          // Immediately ping all paid seat-holders off-app that their Jackpot room just went LIVE
+          void notifyJackpotSeatHolders(String(session._id), {
+            title: `🚀 LIVE NOW: ${session.jackpot?.title || 'Jackpot Arena'}`,
+            body: `Your reserved Jackpot match just started! Tap now to jump into PIN ${gamePin}.`,
+            url: `/join/jackpot/${gamePin}`,
+            tag: `jackpot-live-${gamePin}`,
+            renotify: true,
+            requireInteraction: true
+          }).catch((pushErr) => console.error('[JackpotPush] Live kickoff push error:', pushErr));
         }
 
         // Broadcast to room that the game has started with the 3s prep countdown

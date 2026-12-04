@@ -5,7 +5,11 @@ import {
   devLogin, 
   getMe, 
   logout, 
-  subscribePush, 
+  subscribePush,
+  getPushNotificationStatus,
+  updatePushNotificationPreferences,
+  unsubscribePush,
+  sendTestPush,
   getVapidKey,
   register,
   registerCreator,
@@ -75,8 +79,12 @@ router.get('/vapid-key', getVapidKey);
 // Current user profile check
 router.get('/me', protect, getMe);
 
-// Register web push notifications
+// Web Push notification management
 router.post('/subscribe', protect, subscribePush);
+router.get('/push/status', protect, getPushNotificationStatus);
+router.put('/push/preferences', protect, updatePushNotificationPreferences);
+router.post('/push/unsubscribe', protect, unsubscribePush);
+router.post('/push/test', protect, sendTestPush);
 
 // Logout
 router.post('/logout', protect, logout);

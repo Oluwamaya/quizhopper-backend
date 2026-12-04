@@ -11,6 +11,7 @@ import { sendServerError } from '../middlewares/errorHandler';
 import { emitWalletUpdate } from '../utils/adminEvents';
 import { env } from '../config/env';
 import { sendPlatformAnnouncementEmail } from '../services/emailService';
+import { sendPushToAllSubscribed } from '../services/pushService';
 import {
   finalizeWithdrawalSuccess,
   getPaystackMerchantBalance,
@@ -621,7 +622,7 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
 // Broadcast an alert popup to all connected sockets AND email active users so offline users are notified too
 export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => {
   try {
-    const { message, sendEmail } = req.body;
+    const { message, sendEmail, sendPush } = req.body;
     if (!message || typeof message !== 'string' || !message.trim()) {
       return res.status(400).json({ success: false, message: 'Announcement message cannot be empty' });
     }
@@ -641,7 +642,21 @@ export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => 
     });
 
     const shouldEmail = sendEmail !== false;
+    const shouldPush = sendPush !== false;
     let emailRecipientCount = 0;
+
+    if (shouldPush) {
+      void sendPushToAllSubscribed(
+        {
+          title: '📣 Quiz Hopper Announcement',
+          body: trimmedMessage,
+          url: '/host/dashboard',
+          tag: 'quizhopper-broadcast',
+          renotify: true
+        },
+        'announcements'
+      ).catch((pushErr) => console.error('[BroadcastPush] Background push dispatch failed:', pushErr));
+    }
 
     if (shouldEmail) {
       const recipients = await User.find({
@@ -679,12 +694,15 @@ export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => 
       })();
     }
 
+    const channels: string[] = ['live sockets'];
+    if (shouldPush) channels.push('PWA push alerts');
+    if (shouldEmail) channels.push(`email (${emailRecipientCount} user${emailRecipientCount === 1 ? '' : 's'})`);
+
     return res.status(200).json({
       success: true,
       emailRecipientCount,
-      message: shouldEmail
-        ? `Broadcast dispatched live and queued for email delivery to ${emailRecipientCount} active user(s).`
-        : 'Broadcast announcement dispatched to live sockets.'
+      pushDispatched: shouldPush,
+      message: `Broadcast dispatched via ${channels.join(' + ')}.`
     });
   } catch (error: any) {
     return sendServerError(res, error, 'broadcastAnnouncement');

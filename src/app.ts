@@ -13,6 +13,7 @@ import mongoose from 'mongoose';
 import { env } from './config/env';
 import { connectDB } from './config/db';
 import { startSessionCleanupCron } from './services/cronService';
+import { startPushNotificationScheduler } from './services/pushService';
 import { generalApiLimiter } from './middlewares/rateLimiters';
 import { blockAiScrapersAndCloners, apiHardeningHeaders } from './middlewares/securityMiddleware';
 import { notFoundHandler, errorHandler } from './middlewares/errorHandler';
@@ -193,8 +194,9 @@ app.use(errorHandler);
 setupGameSockets(io);
 setupSupportSockets(io);
 
-// Start inactive session cleanup cron scheduler
+// Start inactive session cleanup cron scheduler & Web Push reminder scheduler
 startSessionCleanupCron(io);
+startPushNotificationScheduler();
 
 // Start server
 server.listen(env.PORT, () => {
