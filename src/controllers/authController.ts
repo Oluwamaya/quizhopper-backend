@@ -5,7 +5,14 @@ import crypto from 'crypto';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { getGlobalConfig } from '../models/AppConfig';
-import { registerSubscription } from '../services/pushService';
+import {
+  registerSubscription,
+  unregisterSubscription,
+  getPushStatus,
+  updatePushPreferences,
+  sendPushNotification,
+  isPushConfigured
+} from '../services/pushService';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { env } from '../config/env';
 import { setCache, getCache, deleteCache } from '../services/redisService';
@@ -1011,14 +1018,102 @@ export const devLogin = async (req: Request, res: Response) => {
 // Register Web Push subscription
 export const subscribePush = async (req: AuthRequest, res: Response) => {
   try {
-    const { subscription } = req.body;
-    if (!subscription) {
-      return res.status(400).json({ success: false, message: 'Subscription payload is required' });
+    const { subscription, preferences } = req.body;
+    if (!subscription || !subscription.endpoint || !subscription.keys?.auth || !subscription.keys?.p256dh) {
+      return res.status(400).json({ success: false, message: 'Valid push subscription payload is required' });
     }
-    await registerSubscription(req.userId!, subscription);
-    return res.status(200).json({ success: true, message: 'Push subscription registered successfully' });
+    const result = await registerSubscription(req.userId!, subscription, preferences);
+    return res.status(200).json({
+      ...result,
+      message: 'Push notifications enabled on this device!'
+    });
   } catch (error: any) {
     return sendServerError(res, error, 'subscribePush');
+  }
+};
+
+// Get current user's Web Push subscription status & preferences
+export const getPushNotificationStatus = async (req: AuthRequest, res: Response) => {
+  try {
+    const status = await getPushStatus(req.userId!);
+    return res.status(200).json({ success: true, ...status });
+  } catch (error: any) {
+    return sendServerError(res, error, 'getPushNotificationStatus');
+  }
+};
+
+// Update user's push notification category preferences (Daily Challenge / Jackpot Alerts / Announcements)
+export const updatePushNotificationPreferences = async (req: AuthRequest, res: Response) => {
+  try {
+    const { dailyChallenge, jackpotAlerts, announcements } = req.body || {};
+    const status = await updatePushPreferences(req.userId!, {
+      dailyChallenge,
+      jackpotAlerts,
+      announcements
+    });
+    return res.status(200).json({
+      success: true,
+      message: 'Notification preferences updated.',
+      ...status
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'updatePushNotificationPreferences');
+  }
+};
+
+// Unsubscribe current device (or all devices) from Web Push
+export const unsubscribePush = async (req: AuthRequest, res: Response) => {
+  try {
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : undefined;
+    const result = await unregisterSubscription(req.userId!, endpoint);
+    return res.status(200).json({
+      ...result,
+      message: 'Push notifications disabled for this device.'
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'unsubscribePush');
+  }
+};
+
+// Send an immediate test push notification to the user's subscribed device(s)
+export const sendTestPush = async (req: AuthRequest, res: Response) => {
+  try {
+    if (!isPushConfigured()) {
+      return res.status(503).json({
+        success: false,
+        message: 'Web Push VAPID keys are not configured on the server yet.'
+      });
+    }
+    const status = await getPushStatus(req.userId!);
+    if (!status.subscribed) {
+      return res.status(400).json({
+        success: false,
+        message: 'Enable notifications on this device first before sending a test alert.'
+      });
+    }
+
+    const result = await sendPushNotification(req.userId!, {
+      title: '🔔 Quiz Hopper Alerts Active!',
+      body: 'You’re all set for 6 PM Daily Challenge streak reminders & reserved Jackpot kickoff alerts.',
+      url: '/solo',
+      tag: 'quizhopper-test',
+      renotify: true
+    });
+
+    if (result.sent === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'No active device subscription received the test push. Try disabling and re-enabling alerts.'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Test push sent to ${result.sent} device${result.sent === 1 ? '' : 's'}!`,
+      ...result
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'sendTestPush');
   }
 };
 

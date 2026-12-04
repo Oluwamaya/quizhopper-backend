@@ -20,6 +20,7 @@ import {
   sendJackpotEventAnnouncementEmail,
   sendJackpotSuperAdminAlertEmail
 } from '../services/emailService';
+import { sendPushToAllSubscribed } from '../services/pushService';
 import { env } from '../config/env';
 import {
   forceCloseActiveRoom,
@@ -600,6 +601,19 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     void (async () => {
       try {
         if (shouldNotifyPlayers) {
+          // Send off-app PWA Push Notification to opted-in players immediately
+          void sendPushToAllSubscribed(
+            {
+              title: `🏆 New Live Jackpot: ${session.jackpot!.title}`,
+              body: `Prize: ${session.jackpot!.prizeLabel} • Tap to reserve your seat before it fills up!`,
+              url: `/join/jackpot/${gamePin}`,
+              tag: `jackpot-new-${gamePin}`,
+              renotify: true
+            },
+            'jackpotAlerts',
+            { excludeAdmins: true }
+          ).catch((pushErr) => console.error('[JackpotPush] New room push error:', pushErr));
+
           const activePlayers = await User.find({
             status: 'active',
             emailVerified: { $ne: false },

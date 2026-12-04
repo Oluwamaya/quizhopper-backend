@@ -9,6 +9,12 @@ export interface IPushSubscription {
   };
 }
 
+export interface IPushPreferences {
+  dailyChallenge: boolean;
+  jackpotAlerts: boolean;
+  announcements: boolean;
+}
+
 export type UserStatus = 'pending' | 'active' | 'suspended';
 
 export interface IUser extends Document {
@@ -33,6 +39,8 @@ export interface IUser extends Document {
   coins: number;        // Credits to host games beyond limit
   salesCount: number;   // Total copy count of quizzes sold
   pushSubscriptions: IPushSubscription[];
+  pushPreferences?: IPushPreferences;
+  lastDailyPushDateKey?: string;
   createdAt: Date;
 }
 
@@ -71,6 +79,12 @@ const UserSchema = new Schema<IUser>({
   coins: { type: Number, default: 0 },
   salesCount: { type: Number, default: 0 },
   pushSubscriptions: [PushSubscriptionSchema],
+  pushPreferences: {
+    dailyChallenge: { type: Boolean, default: true },
+    jackpotAlerts: { type: Boolean, default: true },
+    announcements: { type: Boolean, default: true }
+  },
+  lastDailyPushDateKey: { type: String, maxlength: 16 },
   createdAt: { type: Date, default: Date.now }
 });
 
