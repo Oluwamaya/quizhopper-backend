@@ -171,16 +171,6 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Require phone number to be updated in profile before joining
-    const phoneDigits = (user.phone || '').replace(/\D/g, '');
-    if (!user.phone || phoneDigits.length < 7) {
-      return res.status(400).json({
-        success: false,
-        code: 'PHONE_REQUIRED',
-        message: 'Please add your phone number on your Profile page before joining a prize room.'
-      });
-    }
-
     const session = await GameSession.findOne({ _id: id, isJackpot: true });
     if (!session || !session.jackpot) {
       return res.status(404).json({ success: false, message: 'Prize room not found' });

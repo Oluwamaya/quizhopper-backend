@@ -17,7 +17,7 @@ import {
   getPaystackMerchantBalance,
   refundFailedWithdrawal
 } from '../services/withdrawalService';
-import { getAnthropicCreditSummary } from '../services/aiQuizService';
+import { clearAnthropicUsageHistory, getAnthropicCreditSummary } from '../services/aiQuizService';
 
 // Escape regex metacharacters so user search input is always treated as a
 // literal substring — an unescaped pattern could both cause a NoSQL/ReDoS
@@ -966,12 +966,15 @@ export const syncAnthropicCreditBaseline = async (req: AuthRequest, res: Respons
     }
 
     config.updatedAt = new Date();
-    await config.save();
+    await Promise.all([
+      config.save(),
+      clearAnthropicUsageHistory()
+    ]);
 
     const anthropic = await getAnthropicCreditSummary();
     return res.status(200).json({
       success: true,
-      message: `Anthropic credit baseline synced to $${parsedBal.toFixed(2)}. Future AI calls will deduct automatically.`,
+      message: `Anthropic credit synced to $${parsedBal.toFixed(2)} and previous usage history cleared for the new sync.`,
       anthropic
     });
   } catch (error: any) {

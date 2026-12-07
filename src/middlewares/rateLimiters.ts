@@ -74,3 +74,16 @@ export const pushTestLimiter = rateLimit({
   legacyHeaders: false,
   message: { success: false, message: 'Too many test push notifications. Please wait a few minutes.' }
 });
+
+// Dedicated limiter for /api/solo/start: Daily Challenge & popular topics serve
+// from MongoDB cache at $0 AI cost, while uncached Custom AI enforces per-user
+// soloDailyCustomAiLimit inside startSoloGame. Keying by userId (when signed in)
+// prevents shared Wi-Fi / Nigerian mobile CGNAT players from false 429s.
+export const soloStartLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: any) => (req.userId ? `u:${req.userId}` : `ip:${String(req.ip || 'unknown')}`),
+  message: { success: false, message: 'Too many quiz start requests. Please wait a moment and try again.' }
+});

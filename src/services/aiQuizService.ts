@@ -31,16 +31,16 @@ const TIME_LIMIT_BY_DIFFICULTY: Record<QuizDifficulty, number> = {
 };
 
 const QuestionSchema = z.object({
-  question: z.string().min(5).max(300),
-  options: z.array(z.string().min(1).max(150)).length(4),
-  correctOption: z.string().min(1).max(150)
+  question: z.string().min(3).max(500),
+  options: z.array(z.string().min(1).max(240)).length(4),
+  correctOption: z.string().min(1).max(240)
 });
 
 const QuestionWithExplanationSchema = z.object({
-  question: z.string().min(5).max(300),
-  options: z.array(z.string().min(1).max(150)).length(4),
-  correctOption: z.string().min(1).max(150),
-  explanation: z.string().min(5).max(240)
+  question: z.string().min(3).max(500),
+  options: z.array(z.string().min(1).max(240)).length(4),
+  correctOption: z.string().min(1).max(240),
+  explanation: z.string().min(1).max(600)
 });
 
 export interface GenerateParams {
@@ -167,8 +167,11 @@ Difficulty: ${difficulty}`;
       }
     });
   } catch (err: any) {
-    // If Haiku alias is unavailable on this account, fall back seamlessly to Sonnet
-    if (primaryModel !== fallbackModel && (err?.status === 404 || err?.status === 400)) {
+    // If Haiku alias is unavailable or produces a schema mismatch, fall back seamlessly to Sonnet
+    if (
+      primaryModel !== fallbackModel &&
+      (err?.status === 404 || err?.status === 400 || err instanceof Anthropic.AnthropicError)
+    ) {
       activeModel = fallbackModel;
       response = await client.messages.parse({
         model: fallbackModel,
@@ -211,7 +214,13 @@ Difficulty: ${difficulty}`;
 
   for (const q of questions) {
     if (!q.options.includes(q.correctOption)) {
-      throw new Error('AI generation produced an invalid answer key. Please try again.');
+      const targetNorm = q.correctOption.trim().toLowerCase();
+      const matchedOpt = q.options.find((opt) => opt.trim().toLowerCase() === targetNorm);
+      if (matchedOpt) {
+        q.correctOption = matchedOpt;
+      } else {
+        throw new Error('AI generation produced an invalid answer key. Please try again.');
+      }
     }
 
     const normalizedOptions = q.options.map((opt) => opt.trim().toLowerCase());
@@ -225,10 +234,10 @@ Difficulty: ${difficulty}`;
   }
 
   return questions.map((q) => ({
-    question: q.question,
+    question: q.question.trim(),
     options: shuffle(q.options),
     correctOption: q.correctOption,
-    ...(q.explanation ? { explanation: q.explanation } : {}),
+    ...(q.explanation ? { explanation: q.explanation.trim().slice(0, 260) } : {}),
     timeLimit: TIME_LIMIT_BY_DIFFICULTY[difficulty]
   }));
 };
@@ -322,6 +331,11 @@ const fetchOfficialAnthropicCost30d = async (): Promise<{
       note: 'Could not reach Anthropic Admin Cost API right now.'
     };
   }
+};
+
+export const clearAnthropicUsageHistory = async (): Promise<number> => {
+  const result = await AiUsageLog.deleteMany({});
+  return result.deletedCount || 0;
 };
 
 export const getAnthropicCreditSummary = async (): Promise<AnthropicCreditSummary> => {

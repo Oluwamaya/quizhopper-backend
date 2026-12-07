@@ -13,7 +13,7 @@ const DAILY_POOL_SIZE = 10;
 const SOLO_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const VALID_DIFFICULTIES: QuizDifficulty[] = ['easy', 'medium', 'hard'];
 const VALID_QUESTION_COUNTS = [5, 10, 15];
-const VALID_BOT_COUNTS = [0, 3, 5, 7];
+const VALID_BOT_COUNTS = [0, 1, 2, 3, 4, 5];
 
 export type BotSkill = 'casual' | 'competitive' | 'pro';
 const VALID_BOT_SKILLS: BotSkill[] = ['casual', 'competitive', 'pro'];
@@ -244,14 +244,24 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
     let recentAttempts: any[] = [];
 
     if (identityFilter) {
-      const [allAttempts, dailyDatesRaw] = await Promise.all([
+      const [allAttempts, todayDailyAttempts, dailyDatesRaw] = await Promise.all([
         SoloAttempt.find(identityFilter).sort({ createdAt: -1 }).limit(100).lean(),
+        SoloAttempt.find({ ...identityFilter, mode: 'daily_challenge', dateKey: todayKey })
+          .select('dailySlot score')
+          .lean(),
         SoloAttempt.distinct('dateKey', { ...identityFilter, mode: 'daily_challenge', dateKey: { $ne: null } })
       ]);
 
       let totalCorrect = 0;
       let totalQuestions = 0;
       const playedSlotsToday = new Set<number>();
+
+      for (const da of todayDailyAttempts) {
+        if (da.dailySlot) playedSlotsToday.add(da.dailySlot);
+        if (da.score > personalBest.todayDailyBestScore) {
+          personalBest.todayDailyBestScore = da.score;
+        }
+      }
 
       for (const a of allAttempts) {
         if (a.score > personalBest.highScore) personalBest.highScore = a.score;
@@ -261,12 +271,6 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
         }
         totalCorrect += a.correctCount || 0;
         totalQuestions += a.questionCount || 0;
-        if (a.mode === 'daily_challenge' && a.dateKey === todayKey) {
-          if (a.dailySlot) playedSlotsToday.add(a.dailySlot);
-          if (a.score > personalBest.todayDailyBestScore) {
-            personalBest.todayDailyBestScore = a.score;
-          }
-        }
       }
 
       personalBest.totalGames = allAttempts.length;
@@ -624,9 +628,14 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     console.error('[SoloStart] Failed:', error);
+    const rawMsg = typeof error?.message === 'string' ? error.message : '';
+    const safeMsg =
+      rawMsg.startsWith('AI declined') || rawMsg.startsWith('AI quiz generation')
+        ? rawMsg
+        : 'Could not prepare Solo AI questions right now. Please tap again in a moment.';
     return res.status(502).json({
       success: false,
-      message: error?.message || 'Could not generate Solo AI questions right now. Please try again.'
+      message: safeMsg
     });
   }
 };
