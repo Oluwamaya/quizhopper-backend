@@ -25,5 +25,6 @@ const JackpotEntrySchema = new Schema<IJackpotEntry>({
 // Enforces 1 seat per user per Jackpot Room at the database layer so
 // concurrent join attempts can never double-book or double-charge a player.
 JackpotEntrySchema.index({ gameSession: 1, user: 1 }, { unique: true });
+JackpotEntrySchema.index({ gameSession: 1, status: 1 });
 
 export const JackpotEntry = model<IJackpotEntry>('JackpotEntry', JackpotEntrySchema);

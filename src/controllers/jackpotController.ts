@@ -141,17 +141,6 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Require phone number to be updated in profile before joining so admin
-    // always has full contact details to pay Top 5 winners manually.
-    const phoneDigits = (user.phone || '').replace(/\D/g, '');
-    if (!user.phone || phoneDigits.length < 7) {
-      return res.status(400).json({
-        success: false,
-        code: 'PHONE_REQUIRED',
-        message: 'Please add your phone number on your Profile page before joining a Jackpot Room.'
-      });
-    }
-
     const session = await GameSession.findOne({ _id: id, isJackpot: true, 'jackpot.roomCategory': { $ne: 'creator' } });
     if (!session || !session.jackpot) {
       return res.status(404).json({ success: false, message: 'Jackpot Room not found' });

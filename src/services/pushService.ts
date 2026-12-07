@@ -318,7 +318,7 @@ export const notifyJackpotSeatHolders = async (
   if (!pushConfigured) return { seatHolders: 0, sent: 0 };
 
   const entries = await JackpotEntry.find({
-    session: new mongoose.Types.ObjectId(sessionId),
+    gameSession: new mongoose.Types.ObjectId(sessionId),
     status: 'paid'
   })
     .select('user')

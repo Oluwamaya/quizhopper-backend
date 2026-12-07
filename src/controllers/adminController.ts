@@ -10,7 +10,7 @@ import { sendServerError } from '../middlewares/errorHandler';
 import { emitWalletUpdate } from '../utils/adminEvents';
 import { env } from '../config/env';
 import { sendPlatformAnnouncementEmail } from '../services/emailService';
-import { getAnthropicCreditSummary } from '../services/aiQuizService';
+import { clearAnthropicUsageHistory, getAnthropicCreditSummary } from '../services/aiQuizService';
 import { sendPushToAllSubscribed } from '../services/pushService';
 
 // Escape regex metacharacters so user search input is always treated as a
@@ -568,12 +568,15 @@ export const syncAnthropicCreditBaseline = async (req: AuthRequest, res: Respons
     }
 
     config.updatedAt = new Date();
-    await config.save();
+    await Promise.all([
+      config.save(),
+      clearAnthropicUsageHistory()
+    ]);
 
     const anthropic = await getAnthropicCreditSummary();
     return res.status(200).json({
       success: true,
-      message: `Anthropic credit baseline synced to $${parsedBal.toFixed(2)}. Future AI calls will deduct automatically.`,
+      message: `Anthropic credit synced to $${parsedBal.toFixed(2)} and previous usage history cleared for the new sync.`,
       anthropic
     });
   } catch (error: any) {

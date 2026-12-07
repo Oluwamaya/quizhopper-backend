@@ -179,5 +179,6 @@ GameSessionSchema.index({ state: 1 });
 
 // Covers live Jackpot card queries and admin Jackpot room listings.
 GameSessionSchema.index({ isJackpot: 1, state: 1, createdAt: -1 });
+GameSessionSchema.index({ isJackpot: 1, state: 1, 'jackpot.scheduledAt': 1 });
 
 export const GameSession = model<IGameSession>('GameSession', GameSessionSchema);

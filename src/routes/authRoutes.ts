@@ -25,7 +25,7 @@ import {
   buyCoins
 } from '../controllers/authController';
 import { protect } from '../middlewares/authMiddleware';
-import { authLimiter, signupLimiter } from '../middlewares/rateLimiters';
+import { authLimiter, pushTestLimiter, signupLimiter } from '../middlewares/rateLimiters';
 
 const router = Router();
 
@@ -82,7 +82,7 @@ router.post('/subscribe', protect, subscribePush);
 router.get('/push/status', protect, getPushNotificationStatus);
 router.put('/push/preferences', protect, updatePushNotificationPreferences);
 router.post('/push/unsubscribe', protect, unsubscribePush);
-router.post('/push/test', protect, sendTestPush);
+router.post('/push/test', protect, pushTestLimiter, sendTestPush);
 
 // Logout
 router.post('/logout', protect, logout);

@@ -120,6 +120,8 @@ const SoloAttemptSchema = new Schema<ISoloAttempt>(
 );
 
 SoloAttemptSchema.index({ user: 1, createdAt: -1 });
+SoloAttemptSchema.index({ user: 1, mode: 1, dateKey: 1 });
+SoloAttemptSchema.index({ guestId: 1, mode: 1 });
 SoloAttemptSchema.index({ mode: 1, dateKey: 1, score: -1, totalAnswerTimeMs: 1 });
 
 export const SoloAttempt = model<ISoloAttempt>('SoloAttempt', SoloAttemptSchema);
