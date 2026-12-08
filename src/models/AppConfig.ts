@@ -16,6 +16,8 @@ export interface IAppConfig extends Document {
   creatorRevenueSharePercent: number; // % of paid-coin entry value credited to Creator on finish (e.g. 70)
   creatorFreeGiveawayFeePercent: number; // % platform fee on 0-coin Creator prize rooms (e.g. 5)
   soloDailyCustomAiLimit: number; // free custom AI solo quiz generations per user/IP per day (e.g. 5)
+  companyVaultPercent: number; // % of Net Operating Revenue reserved in Company Operations & Infrastructure Vault before partner split (default 10)
+  adminRevenueSharePercent: number; // % of Net Distributable Revenue (after Company Vault) allocated to Partner Admin (default 30)
   anthropicCreditBaselineUsd: number; // Super Admin synced starting credit balance in USD from Claude Console
   anthropicCreditBaselineAt?: Date; // timestamp when credit baseline was synced
   anthropicLowCreditAlertUsd: number; // warning threshold in USD (e.g. 5)
@@ -38,6 +40,8 @@ const AppConfigSchema = new Schema<IAppConfig>({
   creatorRevenueSharePercent: { type: Number, default: 70 },
   creatorFreeGiveawayFeePercent: { type: Number, default: 5 },
   soloDailyCustomAiLimit: { type: Number, default: 5 },
+  companyVaultPercent: { type: Number, default: 10 },
+  adminRevenueSharePercent: { type: Number, default: 30 },
   anthropicCreditBaselineUsd: { type: Number, default: 0 },
   anthropicCreditBaselineAt: { type: Date },
   anthropicLowCreditAlertUsd: { type: Number, default: 5 },

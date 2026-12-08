@@ -11,10 +11,11 @@ import {
   getAdminWithdrawals,
   approveAdminWithdrawal,
   rejectAdminWithdrawal,
-  syncAnthropicCreditBaseline
+  syncAnthropicCreditBaseline,
+  getPartnerAnalytics
 } from '../controllers/adminController';
 import { protect } from '../middlewares/authMiddleware';
-import { prizeHostProtect, superAdminProtect } from '../middlewares/adminMiddleware';
+import { adminProtect, prizeHostProtect, superAdminProtect } from '../middlewares/adminMiddleware';
 
 const router = Router();
 
@@ -25,6 +26,8 @@ router.use(protect);
 router.get('/config', prizeHostProtect, getAdminConfig);
 // Transactions: Super Admin sees all; Jackpot Admin & Creators strictly scoped to their own rooms' transactions
 router.get('/transactions', prizeHostProtect, getAllTransactions);
+// Read-Only Partner Admin Analytics (Jackpot Admin `isAdmin` & Super Admin ONLY — strictly blocks Content Creators)
+router.get('/partner-analytics', adminProtect, getPartnerAnalytics);
 
 // Everything below is strictly Super Admin only (main engine control room)
 router.use(superAdminProtect);
