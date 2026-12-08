@@ -9,6 +9,8 @@ export interface IAppConfig extends Document {
   signupCoinGift: number; // coins automatically granted to every new user on signup (e.g. 10)
   aiGenerationCoinCost: number; // coins charged per AI quiz generation (e.g. 5)
   soloDailyCustomAiLimit: number; // free custom AI solo quiz generations per user/IP per day (e.g. 5)
+  companyVaultPercent: number; // % of Net Operating Revenue reserved in Company Operations & Infrastructure Vault before partner split (default 10)
+  adminRevenueSharePercent: number; // % of Net Distributable Revenue (after Company Vault) allocated to Partner Admin (default 30)
   anthropicCreditBaselineUsd: number; // Super Admin synced starting credit balance in USD from Claude Console
   anthropicCreditBaselineAt?: Date; // timestamp when credit baseline was synced
   anthropicLowCreditAlertUsd: number; // warning threshold in USD (e.g. 5)
@@ -24,6 +26,8 @@ const AppConfigSchema = new Schema<IAppConfig>({
   signupCoinGift: { type: Number, default: 10 },
   aiGenerationCoinCost: { type: Number, default: 5 },
   soloDailyCustomAiLimit: { type: Number, default: 5 },
+  companyVaultPercent: { type: Number, default: 10 },
+  adminRevenueSharePercent: { type: Number, default: 30 },
   anthropicCreditBaselineUsd: { type: Number, default: 0 },
   anthropicCreditBaselineAt: { type: Date },
   anthropicLowCreditAlertUsd: { type: Number, default: 5 },

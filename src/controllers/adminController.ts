@@ -45,6 +45,13 @@ export const getAdminConfig = async (req: AuthRequest, res: Response) => {
   try {
     const config = await getGlobalConfig();
     res.set('Cache-Control', 'no-store');
+    if (!req.isSuperAdmin) {
+      const safeObj = config.toObject();
+      delete safeObj.anthropicCreditBaselineUsd;
+      delete safeObj.anthropicCreditBaselineAt;
+      delete safeObj.anthropicLowCreditAlertUsd;
+      return res.status(200).json({ success: true, config: safeObj });
+    }
     return res.status(200).json({ success: true, config });
   } catch (error: any) {
     return sendServerError(res, error, 'getAdminConfig');
@@ -61,7 +68,9 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
       quizPriceCoins,
       signupCoinGift,
       aiGenerationCoinCost,
-      soloDailyCustomAiLimit
+      soloDailyCustomAiLimit,
+      companyVaultPercent,
+      adminRevenueSharePercent
     } = req.body;
     const config = await getGlobalConfig();
 
@@ -115,6 +124,22 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
       config.soloDailyCustomAiLimit = parsedLimit;
     }
 
+    if (companyVaultPercent !== undefined) {
+      const val = Number(companyVaultPercent);
+      if (!Number.isFinite(val) || val < 0 || val > 50) {
+        return res.status(400).json({ success: false, message: 'Company Reserve Vault percentage must be between 0% and 50%' });
+      }
+      config.companyVaultPercent = Number(val.toFixed(2));
+    }
+
+    if (adminRevenueSharePercent !== undefined) {
+      const val = Number(adminRevenueSharePercent);
+      if (!Number.isFinite(val) || val < 0 || val > 70) {
+        return res.status(400).json({ success: false, message: 'Partner Admin revenue share must be between 0% and 70%' });
+      }
+      config.adminRevenueSharePercent = Number(val.toFixed(2));
+    }
+
     config.updatedAt = new Date();
     await config.save();
 
@@ -126,6 +151,315 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
     return res.status(200).json({ success: true, message: 'Settings updated successfully', config });
   } catch (error: any) {
     return sendServerError(res, error, 'updateAdminConfig');
+  }
+};
+
+// Estimate Paystack Nigeria processing fee per completed deposit (1.5% + ₦100 on >= ₦2,500, capped at ₦2,000)
+const estimatePaystackDepositFeeNaira = (amountNaira: number): number => {
+  const amt = Number(amountNaira || 0);
+  if (amt <= 0) return 0;
+  const variable = amt * 0.015;
+  const flat = amt >= 2500 ? 100 : 0;
+  return Math.min(2000, Math.round(variable + flat));
+};
+
+// Extract realized cash prize awarded on a finished Official Jackpot session
+const extractFinishedOfficialJackpotPrizeNaira = (session: any): number => {
+  const jp = session?.jackpot;
+  if (!jp) return 0;
+  const winners = Array.isArray(jp.winners) ? jp.winners : [];
+  if (winners.length === 0) return 0;
+
+  const winnerPrizeSum = winners.reduce((sum: number, w: any) => sum + Math.max(0, Number(w?.prizeNaira || 0)), 0);
+  if (winnerPrizeSum > 0) return Math.round(winnerPrizeSum);
+
+  const breakdown = Array.isArray(jp.prizeBreakdown) ? jp.prizeBreakdown : [];
+  if (breakdown.length > 0) {
+    const awardedSum = breakdown
+      .filter((tier: any) => Number(tier?.rank || 0) >= 1 && Number(tier?.rank || 0) <= winners.length)
+      .reduce((sum: number, tier: any) => sum + Math.max(0, Number(tier?.amountNaira || 0)), 0);
+    if (awardedSum > 0) return Math.round(awardedSum);
+  }
+
+  const label = String(jp.prizeLabel || '').trim();
+  if (/(₦|ngn|naira)/i.test(label) || /^\d[\d,\s]*$/.test(label)) {
+    const digits = Number(label.replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(digits) && digits > 0) return Math.round(digits);
+  }
+  return 0;
+};
+
+interface RevenuePeriodBreakdown {
+  grossCashRevenueNaira: number;
+  paidCoinPurchasesNaira: number;
+  platformFeesNaira: number;
+  gatewayFeesNaira: number;
+  officialJackpotPrizesNaira: number;
+  holdsAndPayoutsNaira: number;
+  directDeductionsNaira: number;
+  netOperatingRevenueNaira: number;
+  companyVaultNaira: number;
+  netDistributableNaira: number;
+  adminShareNaira: number;
+  companyPoolShareNaira: number;
+  totalCompanyRetainedNaira: number;
+}
+
+// Single-source-of-truth Company-First Revenue Waterfall shared by Super Admin Overview
+// and Partner Admin Read-Only Analytics. Excludes free signup bonus coins, admin test
+// accounts, unspent wallet balances, and active refundable lobbies; deducts gateway
+// charges and finished Official Jackpot prizes first; reserves Company Vault (default 10%)
+// off the top before computing Partner Admin share (default 30% of remaining 90%).
+const computePartnerRevenueWaterfall = async (config: IAppConfig) => {
+  const coinPrice = Number(config.coinPrice || 200);
+  const companyVaultPercent = Math.min(50, Math.max(0, Number(config.companyVaultPercent ?? 10)));
+  const adminRevenueSharePercent = Math.min(70, Math.max(0, Number(config.adminRevenueSharePercent ?? 30)));
+  const distributablePercent = Number(Math.max(0, 100 - companyVaultPercent).toFixed(2));
+
+  // Africa/Lagos (UTC+1) current month start
+  const lagosOffsetMs = 60 * 60 * 1000;
+  const lagosNow = new Date(Date.now() + lagosOffsetMs);
+  const monthStartUtc = new Date(
+    Date.UTC(lagosNow.getUTCFullYear(), lagosNow.getUTCMonth(), 1, 0, 0, 0) - lagosOffsetMs
+  );
+  const monthLabel = lagosNow.toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+
+  const adminUsers = await User.find({ $or: [{ isAdmin: true }, { isSuperAdmin: true }] })
+    .select('_id')
+    .lean();
+  const adminIds = adminUsers.map((u) => u._id);
+  const nonAdminUserMatch = adminIds.length > 0 ? { $nin: adminIds } : { $exists: true };
+
+  const [
+    allTimeDeposits,
+    allTimeBuyCoinsAgg,
+    monthBuyCoinsAgg,
+    allTimeFinishedOfficialJackpots,
+    monthFinishedOfficialJackpots,
+    activeOfficialLobbies
+  ] = await Promise.all([
+    WalletTransaction.find({
+      type: 'deposit',
+      status: 'completed',
+      user: nonAdminUserMatch
+    })
+      .select('amountMoney createdAt')
+      .lean(),
+    WalletTransaction.aggregate([
+      {
+        $match: {
+          status: 'completed',
+          user: nonAdminUserMatch,
+          type: 'buy_coins'
+        }
+      },
+      { $group: { _id: null, totalMoney: { $sum: '$amountMoney' } } }
+    ]),
+    WalletTransaction.aggregate([
+      {
+        $match: {
+          status: 'completed',
+          user: nonAdminUserMatch,
+          createdAt: { $gte: monthStartUtc },
+          type: 'buy_coins'
+        }
+      },
+      { $group: { _id: null, totalMoney: { $sum: '$amountMoney' } } }
+    ]),
+    GameSession.find({
+      isJackpot: true,
+      'jackpot.roomCategory': { $ne: 'creator' },
+      state: 'FINISHED'
+    })
+      .select('jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
+      .lean(),
+    GameSession.find({
+      isJackpot: true,
+      'jackpot.roomCategory': { $ne: 'creator' },
+      state: 'FINISHED',
+      finishedAt: { $gte: monthStartUtc }
+    })
+      .select('jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
+      .lean(),
+    GameSession.find({
+      isJackpot: true,
+      'jackpot.roomCategory': { $ne: 'creator' },
+      state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }
+    })
+      .select('jackpot.entryCostCoins jackpot.paidSeatsCount')
+      .lean()
+  ]);
+
+  let allTimeVerifiedDepositsNaira = 0;
+  let allTimeGatewayFeesNaira = 0;
+  let monthGatewayFeesNaira = 0;
+
+  for (const dep of allTimeDeposits) {
+    const amt = Math.max(0, Number(dep.amountMoney || 0));
+    allTimeVerifiedDepositsNaira += amt;
+    const fee = estimatePaystackDepositFeeNaira(amt);
+    allTimeGatewayFeesNaira += fee;
+    if (dep.createdAt && new Date(dep.createdAt) >= monthStartUtc) {
+      monthGatewayFeesNaira += fee;
+    }
+  }
+
+  // Active refundable Official Jackpot lobby seats are held back until the match finishes
+  const activeLobbyCoinHoldNaira = activeOfficialLobbies.reduce((sum, s: any) => {
+    const entryCost = Math.max(0, Number(s?.jackpot?.entryCostCoins || 0));
+    const seats = Math.max(0, Number(s?.jackpot?.paidSeatsCount || 0));
+    return sum + entryCost * seats * coinPrice;
+  }, 0);
+
+  const enforcePaystackCashCap = env.NODE_ENV === 'production' || allTimeVerifiedDepositsNaira > 0;
+
+  const buildPeriod = (
+    rawBuyCoinsAbs: number,
+    gatewayFeesRaw: number,
+    finishedJackpotSessions: any[]
+  ): RevenuePeriodBreakdown => {
+    const paidCoinPurchasesNaira = enforcePaystackCashCap
+      ? Math.round(Math.min(rawBuyCoinsAbs, allTimeVerifiedDepositsNaira))
+      : Math.round(rawBuyCoinsAbs);
+
+    const platformFeesNaira = 0;
+    const grossCashRevenueNaira = paidCoinPurchasesNaira;
+
+    const gatewayFeesNaira = Math.round(gatewayFeesRaw);
+    const officialJackpotPrizesNaira = finishedJackpotSessions.reduce(
+      (sum, s) => sum + extractFinishedOfficialJackpotPrizeNaira(s),
+      0
+    );
+    const holdsAndPayoutsNaira = Math.min(paidCoinPurchasesNaira, Math.round(activeLobbyCoinHoldNaira));
+
+    const directDeductionsNaira = gatewayFeesNaira + officialJackpotPrizesNaira + holdsAndPayoutsNaira;
+    const netOperatingRevenueNaira = Math.max(0, grossCashRevenueNaira - directDeductionsNaira);
+
+    // Company Vault (rounded up) comes off the top before the 90% Distributable Pool is split
+    const companyVaultNaira = Math.ceil(netOperatingRevenueNaira * (companyVaultPercent / 100));
+    const netDistributableNaira = Math.max(0, netOperatingRevenueNaira - companyVaultNaira);
+    const adminShareNaira = Math.floor(netDistributableNaira * (adminRevenueSharePercent / 100));
+    const companyPoolShareNaira = Math.max(0, netDistributableNaira - adminShareNaira);
+    const totalCompanyRetainedNaira = companyVaultNaira + companyPoolShareNaira;
+
+    return {
+      grossCashRevenueNaira,
+      paidCoinPurchasesNaira,
+      platformFeesNaira,
+      gatewayFeesNaira,
+      officialJackpotPrizesNaira,
+      holdsAndPayoutsNaira,
+      directDeductionsNaira,
+      netOperatingRevenueNaira,
+      companyVaultNaira,
+      netDistributableNaira,
+      adminShareNaira,
+      companyPoolShareNaira,
+      totalCompanyRetainedNaira
+    };
+  };
+
+  const allTime = buildPeriod(
+    Math.abs(Number(allTimeBuyCoinsAgg[0]?.totalMoney || 0)),
+    allTimeGatewayFeesNaira,
+    allTimeFinishedOfficialJackpots
+  );
+
+  const thisMonth = buildPeriod(
+    Math.abs(Number(monthBuyCoinsAgg[0]?.totalMoney || 0)),
+    monthGatewayFeesNaira,
+    monthFinishedOfficialJackpots
+  );
+
+  return {
+    monthLabel,
+    rates: {
+      companyVaultPercent,
+      distributablePercent,
+      adminRevenueSharePercent,
+      companyPoolSharePercent: Number(Math.max(0, 100 - adminRevenueSharePercent).toFixed(2))
+    },
+    thisMonth,
+    allTime
+  };
+};
+
+// Read-Only Partner Admin Analytics (Accessible to Jackpot Admin `isAdmin` & Super Admin)
+export const getPartnerAnalytics = async (_req: AuthRequest, res: Response) => {
+  try {
+    const config = await getGlobalConfig();
+    const lagosOffsetMs = 60 * 60 * 1000;
+    const lagosNow = new Date(Date.now() + lagosOffsetMs);
+    const monthStartUtc = new Date(
+      Date.UTC(lagosNow.getUTCFullYear(), lagosNow.getUTCMonth(), 1, 0, 0, 0) - lagosOffsetMs
+    );
+
+    const nonAdminFilter = { isAdmin: { $ne: true }, isSuperAdmin: { $ne: true } };
+
+    const [
+      totalUsers,
+      verifiedUsers,
+      newUsersThisMonth,
+      completedQuizzes,
+      completedOfficialJackpots,
+      activeLiveRooms,
+      waterfall
+    ] = await Promise.all([
+      User.countDocuments(nonAdminFilter),
+      User.countDocuments({ ...nonAdminFilter, status: 'active', emailVerified: { $ne: false } }),
+      User.countDocuments({ ...nonAdminFilter, createdAt: { $gte: monthStartUtc } }),
+      GameSession.countDocuments({ isJackpot: { $ne: true }, state: 'FINISHED' }),
+      GameSession.countDocuments({
+        isJackpot: true,
+        'jackpot.roomCategory': { $ne: 'creator' },
+        state: 'FINISHED'
+      }),
+      GameSession.countDocuments({
+        'jackpot.roomCategory': { $ne: 'creator' },
+        state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }
+      }),
+      computePartnerRevenueWaterfall(config)
+    ]);
+
+    const stripInternalRetained = (p: RevenuePeriodBreakdown) => ({
+      grossCashRevenueNaira: p.grossCashRevenueNaira,
+      paidCoinPurchasesNaira: p.paidCoinPurchasesNaira,
+      platformFeesNaira: p.platformFeesNaira,
+      gatewayFeesNaira: p.gatewayFeesNaira,
+      officialJackpotPrizesNaira: p.officialJackpotPrizesNaira,
+      holdsAndPayoutsNaira: p.holdsAndPayoutsNaira,
+      directDeductionsNaira: p.directDeductionsNaira,
+      netOperatingRevenueNaira: p.netOperatingRevenueNaira,
+      companyVaultNaira: p.companyVaultNaira,
+      netDistributableNaira: p.netDistributableNaira,
+      adminShareNaira: p.adminShareNaira
+    });
+
+    res.set('Cache-Control', 'no-store');
+    return res.status(200).json({
+      success: true,
+      analytics: {
+        generatedAt: new Date().toISOString(),
+        monthLabel: waterfall.monthLabel,
+        rates: {
+          companyVaultPercent: waterfall.rates.companyVaultPercent,
+          distributablePercent: waterfall.rates.distributablePercent,
+          adminRevenueSharePercent: waterfall.rates.adminRevenueSharePercent
+        },
+        community: {
+          totalUsers,
+          verifiedUsers,
+          newUsersThisMonth,
+          completedQuizzes,
+          completedOfficialJackpots,
+          activeLiveRooms
+        },
+        thisMonth: stripInternalRetained(waterfall.thisMonth),
+        allTime: stripInternalRetained(waterfall.allTime)
+      }
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'getPartnerAnalytics');
   }
 };
 
@@ -149,7 +483,8 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
       coinsAgg,
       depositAgg,
       txnBreakdown,
-      anthropicSummary
+      anthropicSummary,
+      partnerWaterfall
     ] = await Promise.all([
       User.countDocuments(),
       Quiz.countDocuments({ isDefault: false }),
@@ -180,7 +515,8 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
           }
         }
       ]),
-      getAnthropicCreditSummary()
+      getAnthropicCreditSummary(),
+      computePartnerRevenueWaterfall(config)
     ]);
 
     const byType = new Map<string, { totalCoins: number; totalMoney: number; count: number }>();
@@ -244,7 +580,8 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
             totalPaidEntries: totalJackpotPaidEntries
           }
         },
-        anthropic: anthropicSummary
+        anthropic: anthropicSummary,
+        partnerSplit: partnerWaterfall
       }
     });
   } catch (error: any) {
