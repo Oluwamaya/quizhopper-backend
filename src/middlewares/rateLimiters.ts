@@ -98,3 +98,14 @@ export const jackpotInviteLookupLimiter = rateLimit({
   keyGenerator: (req: any) => (req.userId ? `u:${req.userId}` : `ip:${String(req.ip || 'unknown')}`),
   message: { success: false, message: 'Too many invite code lookups. Please wait a few minutes and try again.' }
 });
+
+// Protects standard game PIN pre-flight checks (/api/games/check-pin/:pin) against
+// brute-force room enumeration while remaining generous for school/event shared Wi-Fi.
+export const roomPinCheckLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 150,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: any) => (req.userId ? `u:${req.userId}` : `ip:${String(req.ip || 'unknown')}`),
+  message: { success: false, message: 'Too many room PIN checks. Please wait a moment and try again.' }
+});

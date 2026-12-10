@@ -51,6 +51,110 @@ export const getPublicRoomShareMeta = async (req: Request, res: Response) => {
   }
 };
 
+// Public pre-flight check for a standard game PIN before a guest picks avatar/nickname.
+// Blocks latecomers immediately once a quiz has started, is full, or is locked by host.
+export const checkPublicRoomPin = async (req: Request, res: Response) => {
+  try {
+    const cleanPin = String(req.params.pin || '').replace(/[^0-9]/g, '');
+    if (cleanPin.length < 5 || cleanPin.length > 6) {
+      return res.status(404).json({ success: false, message: 'No active quiz room found for this PIN.' });
+    }
+
+    const session: any = await GameSession.findOne({
+      gamePin: cleanPin,
+      isJackpot: { $ne: true },
+      state: { $nin: ['FINISHED', 'CANCELLED'] }
+    })
+      .sort({ createdAt: -1 })
+      .populate('quiz', 'title questions')
+      .lean();
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'No active quiz room found for this PIN.' });
+    }
+
+    const playerCount = Array.isArray(session.players) ? session.players.length : 0;
+    const playerLimit = Number(session.playerLimit || 10);
+
+    if (session.state !== 'LOBBY') {
+      return res.status(403).json({
+        success: false,
+        code: 'QUIZ_ALREADY_STARTED',
+        started: true,
+        message: 'This quiz has already started and is now closed to new players.'
+      });
+    }
+
+    if (session.isLocked) {
+      return res.status(403).json({
+        success: false,
+        code: 'ROOM_LOCKED',
+        locked: true,
+        message: 'This quiz lobby has been locked by the host.'
+      });
+    }
+
+    if (playerCount >= playerLimit) {
+      return res.status(400).json({
+        success: false,
+        code: 'ROOM_FULL',
+        isFull: true,
+        message: `This room is full (${playerCount}/${playerLimit} players).`
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      room: {
+        gamePin: session.gamePin,
+        title: session.quiz?.title || 'Live Quiz Session',
+        totalQuestions: Array.isArray(session.quiz?.questions) ? session.quiz.questions.length : 0,
+        playerCount,
+        playerLimit,
+        scheduledAt: session.scheduledAt || null
+      }
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'checkPublicRoomPin');
+  }
+};
+
+// Retrieve currently active / scheduled non-Jackpot rooms hosted by the authenticated user
+export const getActiveHostedRooms = async (req: AuthRequest, res: Response) => {
+  try {
+    const hostId = req.userId;
+    const sessions = await GameSession.find({
+      host: hostId,
+      isJackpot: { $ne: true },
+      state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }
+    })
+      .populate('quiz', 'title questions')
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .lean();
+
+    const rooms = sessions.map((s: any) => ({
+      id: String(s._id),
+      gamePin: s.gamePin,
+      quizTitle: s.quiz?.title || 'Quiz Session',
+      totalQuestions: Array.isArray(s.quiz?.questions) ? s.quiz.questions.length : 0,
+      playerCount: Array.isArray(s.players) ? s.players.length : 0,
+      playerLimit: s.playerLimit || 10,
+      state: s.state,
+      chatEnabled: s.chatEnabled !== false,
+      autoNext: Boolean(s.autoNext),
+      autoNextDelaySeconds: s.autoNextDelaySeconds || 5,
+      isLocked: Boolean(s.isLocked),
+      scheduledAt: s.scheduledAt || null,
+      createdAt: s.createdAt
+    }));
+
+    return res.status(200).json({ success: true, rooms });
+  } catch (error: any) {
+    return sendServerError(res, error, 'getActiveHostedRooms');
+  }
+};
+
 // Retrieve current platform pricing: hosting capacity costs and the coin exchange rate
 export const getHostingPricing = async (req: AuthRequest, res: Response) => {
   try {

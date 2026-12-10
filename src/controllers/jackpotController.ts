@@ -22,7 +22,7 @@ import {
   sendJackpotEventAnnouncementEmail,
   sendJackpotSuperAdminAlertEmail
 } from '../services/emailService';
-import { sendPushToAllSubscribed } from '../services/pushService';
+import { sendPushToAllSubscribed, notifyJackpotRoomUpdated } from '../services/pushService';
 import { env } from '../config/env';
 import {
   forceCloseActiveRoom,
@@ -493,6 +493,7 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       jackpot: {
         id: String(session._id),
         title: session.jackpot.title,
+        prizeType: session.jackpot.prizeType || 'cash',
         prizeLabel: session.jackpot.prizeLabel,
         roomCategory: session.jackpot.roomCategory || 'jackpot',
         hostHandle: session.jackpot.hostHandle || null,
@@ -500,7 +501,8 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
         prizeBreakdown: session.jackpot.prizeBreakdown || [],
         prizePoolEscrowNaira: session.jackpot.prizePoolEscrowNaira || 0,
         entryCostCoins: entryCost,
-        playerLimit: session.playerLimit
+        playerLimit: session.playerLimit,
+        scheduledAt: session.jackpot.scheduledAt || null
       }
     });
   } catch (error: any) {
@@ -1631,7 +1633,21 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
 
     const oldSchedMs = existing.jackpot.scheduledAt ? new Date(existing.jackpot.scheduledAt).getTime() : 0;
     const newSchedMs = parsedScheduledAt ? parsedScheduledAt.getTime() : 0;
-    const scheduleMovedFuture = newSchedMs > Date.now() + 2 * 60 * 1000 && newSchedMs !== oldSchedMs;
+    const msUntilNewStart = newSchedMs - Date.now();
+    const scheduleMovedFuture = msUntilNewStart > 2 * 60 * 1000 && newSchedMs !== oldSchedMs;
+
+    const resetReminderFlags: Record<string, any> = {};
+    if (scheduleMovedFuture) {
+      resetReminderFlags['jackpot.reminder15mPushSent'] = false;
+      resetReminderFlags['jackpot.scheduledStartAlertSent'] = false;
+      resetReminderFlags['jackpot.livePushSent'] = false;
+      if (msUntilNewStart > 12 * 60 * 1000) {
+        resetReminderFlags['jackpot.reminder10mSent'] = false;
+      }
+      if (msUntilNewStart > 32 * 60 * 1000) {
+        resetReminderFlags['jackpot.reminder30mSent'] = false;
+      }
+    }
 
     const updateDoc: any = {
       $set: {
@@ -1650,9 +1666,7 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
         'jackpot.escrowStatus': newEscrowStatus,
         'jackpot.entryCostCoins': parsedEntryCost,
         'jackpot.defaultTimeLimit': parsedTimer,
-        ...(scheduleMovedFuture
-          ? { 'jackpot.reminder15mPushSent': false, 'jackpot.livePushSent': false }
-          : {})
+        ...resetReminderFlags
       }
     };
     if (parsedScheduledAt) {
@@ -1719,7 +1733,61 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
     if (updatedHostBalance !== undefined) {
       emitWalletUpdate(io, hostIdStr, { balance: updatedHostBalance });
     }
-    emitJackpotLiveUpdate(io);
+    if (!existing.jackpot.isPrivate || !parsedIsPrivate) {
+      emitJackpotLiveUpdate(io);
+    }
+
+    // Notify all reserved (paid) seat-holders via BOTH PWA Push and Email when room settings changed
+    if (joinedCount > 0) {
+      const changes: string[] = [];
+      if (existing.jackpot.title !== title.trim()) {
+        changes.push(`Title updated to "${title.trim()}"`);
+      }
+      if (existing.jackpot.prizeLabel !== resolvedPrizeLabel) {
+        changes.push(`Prize updated to ${resolvedPrizeLabel}`);
+      }
+      if ((existing.jackpot.winnerCount || 1) !== parsedWinnerCount) {
+        changes.push(`Qualifying winners updated to Top ${parsedWinnerCount}`);
+      }
+      if (existing.playerLimit !== parsedLimit) {
+        changes.push(`Max seats updated to ${parsedLimit}`);
+      }
+      if (oldSchedMs !== newSchedMs) {
+        const schedText = parsedScheduledAt
+          ? new Date(parsedScheduledAt).toLocaleString('en-NG', {
+              weekday: 'short',
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit'
+            })
+          : 'Live Now (Immediate Start)';
+        changes.push(`Start time updated to ${schedText}`);
+      }
+      if (existing.jackpot.defaultTimeLimit !== parsedTimer) {
+        changes.push(`Question timer updated to ${parsedTimer}s`);
+      }
+      if (Boolean(existing.autoNext) !== parsedAutoNext) {
+        changes.push(`Progression set to ${parsedAutoNext ? `Auto-Next (${parsedAutoNextDelay}s)` : 'Manual Next'}`);
+      }
+      const oldQCount = Array.isArray(existing.randomizedQuestions) ? existing.randomizedQuestions.length : 0;
+      if (oldQCount !== cleanQuestions.length) {
+        changes.push(`Questions updated (${cleanQuestions.length} questions)`);
+      } else if (changes.length === 0) {
+        changes.push('Quiz questions were updated by the host');
+      }
+
+      if (changes.length > 0) {
+        void notifyJackpotRoomUpdated({
+          sessionId: String(existing._id),
+          gamePin: existing.gamePin,
+          roomCategory: existing.jackpot.roomCategory === 'creator' ? 'creator' : 'jackpot',
+          roomTitle: title.trim(),
+          prizeLabel: resolvedPrizeLabel,
+          changes
+        }).catch((nErr) => console.error('[JackpotEditNotify] Notification error:', nErr));
+      }
+    }
 
     return res.status(200).json({
       success: true,

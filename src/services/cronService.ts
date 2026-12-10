@@ -69,14 +69,21 @@ export const startSessionCleanupCron = (io: Server) => {
         let shouldClose = false;
         let reason = '';
 
-        // Case 1: Lobby created but empty for over 30 minutes
-        if (session.state === 'LOBBY' && session.players.length === 0 && ageMinutes >= 30) {
+        const scheduledMs = session.scheduledAt ? new Date(session.scheduledAt).getTime() : 0;
+        const standardAnchorMs = Math.max(
+          session.createdAt.getTime(),
+          Number.isFinite(scheduledMs) ? scheduledMs : 0
+        );
+        const minutesPastAnchor = (now.getTime() - standardAnchorMs) / (1000 * 60);
+
+        // Case 1: Lobby created (or scheduled window passed) but empty for over 30 minutes
+        if (session.state === 'LOBBY' && session.players.length === 0 && minutesPastAnchor >= 30) {
           shouldClose = true;
-          reason = 'Lobby remained empty for over 30 minutes';
+          reason = 'Lobby remained empty for over 30 minutes past open time';
         }
         
         // Case 2: Abandoned live room open for over 2 hours (host forgot to end it)
-        if (session.state !== 'LOBBY' && ageMinutes >= 120) {
+        if (session.state !== 'LOBBY' && minutesPastAnchor >= 120) {
           shouldClose = true;
           reason = 'Active match remained open for over 2 hours';
         }

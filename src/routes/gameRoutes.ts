@@ -1,11 +1,23 @@
 import { Router } from 'express';
-import { getGameHistory, getHostingPricing, deleteGameHistory, getPublicRoomShareMeta } from '../controllers/gameHistoryController';
+import {
+  getGameHistory,
+  getHostingPricing,
+  deleteGameHistory,
+  getPublicRoomShareMeta,
+  checkPublicRoomPin,
+  getActiveHostedRooms
+} from '../controllers/gameHistoryController';
 import { protect } from '../middlewares/authMiddleware';
+import { roomPinCheckLimiter } from '../middlewares/rateLimiters';
 
 const router = Router();
 
-// Public read-only room metadata for WhatsApp / Open Graph invite link previews
+// Public read-only room metadata & pre-flight PIN checks
 router.get('/share-meta/:pin', getPublicRoomShareMeta);
+router.get('/check-pin/:pin', roomPinCheckLimiter, checkPublicRoomPin);
+
+// Host active/scheduled rooms recovery
+router.get('/active-hosted', protect, getActiveHostedRooms);
 
 // Retrieve game session host history
 router.get('/history', protect, getGameHistory);

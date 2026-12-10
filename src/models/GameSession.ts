@@ -13,6 +13,7 @@ export interface IPlayerAnswer {
 export interface IPlayer {
   socketId?: string;
   userId?: Schema.Types.ObjectId | string;
+  rejoinToken?: string;
   nickname: string;
   avatar: string;
   score: number;
@@ -63,7 +64,10 @@ export interface IJackpotMeta {
   paidSeatsCount: number;
   defaultTimeLimit: number;
   scheduledAt?: Date;
+  reminder30mSent?: boolean;
   reminder15mPushSent?: boolean;
+  reminder10mSent?: boolean;
+  scheduledStartAlertSent?: boolean;
   livePushSent?: boolean;
   cancelReason?: string;
   refundProcessedAt?: Date;
@@ -85,6 +89,8 @@ export interface IGameSession extends Document {
                         // broadcast only — so only this on/off flag lives here.
   autoNext: boolean; // Host-controlled before quiz start (or in Jackpot/Creator room config); locked once started
   autoNextDelaySeconds: number; // Seconds to show scoreboard before auto-advancing (3-15, default 5)
+  scheduledAt?: Date;
+  isLocked?: boolean;
   isJackpot: boolean;
   jackpot?: IJackpotMeta;
   randomizedQuestions?: IQuestion[];
@@ -104,6 +110,7 @@ const PlayerAnswerSchema = new Schema<IPlayerAnswer>({
 const PlayerSchema = new Schema<IPlayer>({
   socketId: { type: String },
   userId: { type: Schema.Types.ObjectId, ref: 'User' },
+  rejoinToken: { type: String },
   nickname: { type: String, required: true },
   avatar: { type: String, required: true },
   score: { type: Number, default: 0 },
@@ -154,7 +161,10 @@ const JackpotMetaSchema = new Schema<IJackpotMeta>({
   paidSeatsCount: { type: Number, default: 0, min: 0 },
   defaultTimeLimit: { type: Number, default: 15, min: 5, max: 120 },
   scheduledAt: { type: Date },
+  reminder30mSent: { type: Boolean, default: false },
   reminder15mPushSent: { type: Boolean, default: false },
+  reminder10mSent: { type: Boolean, default: false },
+  scheduledStartAlertSent: { type: Boolean, default: false },
   livePushSent: { type: Boolean, default: false },
   cancelReason: { type: String },
   refundProcessedAt: { type: Date },
@@ -181,6 +191,8 @@ const GameSessionSchema = new Schema<IGameSession>({
   chatEnabled: { type: Boolean, default: true },
   autoNext: { type: Boolean, default: false },
   autoNextDelaySeconds: { type: Number, default: 5, min: 3, max: 15 },
+  scheduledAt: { type: Date },
+  isLocked: { type: Boolean, default: false },
   isJackpot: { type: Boolean, default: false },
   jackpot: { type: JackpotMetaSchema },
   randomizedQuestions: [SessionQuestionSchema],

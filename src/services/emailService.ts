@@ -920,3 +920,148 @@ export const sendPlatformAnnouncementEmail = async (params: {
     })
   });
 };
+
+export const sendJackpotReminderEmail = async (params: {
+  to: string;
+  name: string;
+  stage: '30m' | '10m' | 'start' | 'live';
+  roomCategory?: 'jackpot' | 'creator';
+  roomTitle: string;
+  prizeLabel: string;
+  gamePin: string;
+  scheduledAt?: Date | string | null;
+  joinUrl: string;
+}) => {
+  const isCreator = params.roomCategory === 'creator';
+  const eventLabel = isCreator ? 'Creator Prize Room' : 'Jackpot Arena';
+  const scheduleText = params.scheduledAt
+    ? new Date(params.scheduledAt).toLocaleString('en-NG', {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+    : 'Now';
+
+  let subject = '';
+  let badgeTitle = '';
+  let leadText = '';
+  let calloutTop = '';
+  let calloutMain = '';
+  let accent: EmailAccent = 'amber';
+  let ctaLabel = 'Enter Waiting Room';
+
+  if (params.stage === '30m') {
+    subject = `⏰ 30 mins left: "${params.roomTitle}" starts soon!`;
+    badgeTitle = '30-Minute Event Reminder';
+    leadText = `Your reserved seat in the ${eventLabel} <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong> kicks off in <strong style="color:#b45309;">~30 minutes</strong>.`;
+    calloutTop = 'Starts In';
+    calloutMain = '30 Minutes';
+    accent = 'amber';
+  } else if (params.stage === '10m') {
+    subject = `⚡ 10 mins to kickoff: "${params.roomTitle}" (${params.gamePin})`;
+    badgeTitle = '10-Minute Final Call';
+    leadText = `Get ready! Your reserved ${eventLabel} <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong> starts in <strong style="color:#b45309;">~10 minutes</strong>. Enter the lobby early so you don’t miss Question #1!`;
+    calloutTop = 'Starting Very Soon';
+    calloutMain = '10 Minutes Left';
+    accent = 'amber';
+  } else if (params.stage === 'start') {
+    subject = `🎯 It's Time! "${params.roomTitle}" starts now (PIN: ${params.gamePin})`;
+    badgeTitle = 'Event Kickoff Time';
+    leadText = `It is kickoff time for <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong>! Join your waiting room right now — the host can start the quiz at any moment.`;
+    calloutTop = 'Kickoff Window Open';
+    calloutMain = 'Join Lobby Now';
+    accent = 'emerald';
+    ctaLabel = 'Join Lobby Now';
+  } else {
+    subject = `🚀 LIVE NOW: "${params.roomTitle}" just started — Join PIN ${params.gamePin}!`;
+    badgeTitle = 'Quiz Started Live';
+    leadText = `The host just started <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong>! Tap below immediately to jump into your live seat.`;
+    calloutTop = 'Quiz Live Now';
+    calloutMain = `PIN: ${params.gamePin}`;
+    accent = 'emerald';
+    ctaLabel = 'Jump Into Live Quiz →';
+  }
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 18px;">${leadText}</p>
+    ${renderHeroCallout(calloutTop, calloutMain, accent, `${params.roomTitle} • ${params.prizeLabel}`)}
+    ${renderDetailsTable([
+      { label: eventLabel, value: params.roomTitle },
+      { label: 'Prize Pool', value: params.prizeLabel, highlight: 'emerald' },
+      { label: 'Room PIN', value: params.gamePin, highlight: 'indigo' },
+      { label: 'Scheduled Time', value: scheduleText }
+    ])}
+    ${renderButton(params.joinUrl, ctaLabel, accent === 'emerald' ? 'emerald' : 'indigo')}
+    <p style="margin:0;font-size:12px;color:#64748b;">
+      You received this reminder because you reserved a seat in "${escapeHtml(params.roomTitle)}" on Quiz Hopper.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject,
+    html: wrapEmailLayout({
+      title: badgeTitle,
+      bodyHtml,
+      accent,
+      preheader: `${params.roomTitle} (${params.prizeLabel}) — PIN ${params.gamePin}`
+    })
+  });
+};
+
+export const sendJackpotRoomUpdatedEmail = async (params: {
+  to: string;
+  name: string;
+  roomCategory?: 'jackpot' | 'creator';
+  roomTitle: string;
+  prizeLabel: string;
+  gamePin: string;
+  changes: string[];
+  joinUrl: string;
+}) => {
+  const eventLabel = params.roomCategory === 'creator' ? 'Creator Prize Room' : 'Jackpot Room';
+  const changeRowsHtml = params.changes
+    .map(
+      (c) =>
+        `<li style="margin:0 0 8px;color:#1e293b;font-size:14px;line-height:1.5;">• ${escapeHtml(c)}</li>`
+    )
+    .join('');
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 18px;">The host updated settings for <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong> — your reserved ${eventLabel} seat remains confirmed with all updates below:</p>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#eef2ff;border:1px solid #c7d2fe;border-radius:12px;margin:0 0 20px;border-collapse:separate;">
+      <tr>
+        <td style="padding:16px 18px;">
+          <p style="margin:0 0 10px;font-size:12px;font-weight:800;letter-spacing:0.6px;text-transform:uppercase;color:#3730a3;">What Changed</p>
+          <ul style="margin:0;padding:0;list-style:none;">
+            ${changeRowsHtml}
+          </ul>
+        </td>
+      </tr>
+    </table>
+    ${renderDetailsTable([
+      { label: eventLabel, value: params.roomTitle },
+      { label: 'Prize Pool', value: params.prizeLabel, highlight: 'emerald' },
+      { label: 'Room PIN', value: params.gamePin, highlight: 'indigo' }
+    ])}
+    ${renderButton(params.joinUrl, 'View Updated Event Card', 'indigo')}
+    <p style="margin:0;font-size:12px;color:#64748b;">
+      Your entry coins and reserved seat stay untouched. Open the link above anytime to review the updated schedule or enter the lobby.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `📝 Event Updated: "${params.roomTitle}" (Your seat is still confirmed)`,
+    html: wrapEmailLayout({
+      title: 'Event Details Updated',
+      bodyHtml,
+      accent: 'indigo',
+      preheader: `Updated details for "${params.roomTitle}": ${params.changes[0] || 'Review changes'}`
+    })
+  });
+};
