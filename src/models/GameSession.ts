@@ -45,6 +45,7 @@ export interface IJackpotWinner {
 
 export interface IJackpotMeta {
   title: string;
+  isPrivate?: boolean;
   prizeType?: 'cash' | 'item';
   prizeLabel: string;
   roomCategory?: 'jackpot' | 'creator';
@@ -135,6 +136,7 @@ const JackpotWinnerSchema = new Schema<IJackpotWinner>({
 
 const JackpotMetaSchema = new Schema<IJackpotMeta>({
   title: { type: String, required: true, maxlength: 120 },
+  isPrivate: { type: Boolean, default: false },
   prizeType: { type: String, enum: ['cash', 'item'], default: 'cash' },
   prizeLabel: { type: String, required: true, maxlength: 120 },
   roomCategory: { type: String, enum: ['jackpot', 'creator'], default: 'jackpot' },

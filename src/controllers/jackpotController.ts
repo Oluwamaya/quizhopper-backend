@@ -104,9 +104,9 @@ export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    // Everyone else sees rooms in LOBBY. Authenticated players who already paid
-    // also see active (QUESTION_ACTIVE / SCOREBOARD) rooms they joined so they
-    // can seamlessly re-enter if they closed their tab.
+    // Everyone else sees public rooms in LOBBY. Private/Invite-Only rooms are
+    // strictly excluded from the public board unless the authenticated player has
+    // ALREADY reserved/paid a seat in that room (so they can always re-enter).
     const filter: any = isCreatorCaller
       ? {
           isJackpot: true,
@@ -118,11 +118,11 @@ export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
         ? {
             isJackpot: true,
             $or: [
-              { state: 'LOBBY' },
-              { state: { $in: ['GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }, 'players.userId': userId }
+              { state: 'LOBBY', 'jackpot.isPrivate': { $ne: true } },
+              { state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }, 'players.userId': userId }
             ]
           }
-        : { isJackpot: true, state: 'LOBBY' };
+        : { isJackpot: true, 'jackpot.isPrivate': { $ne: true }, state: 'LOBBY' };
 
     const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
     if (rawSearch) {
@@ -146,12 +146,60 @@ export const getLiveJackpotRooms = async (req: AuthRequest, res: Response) => {
   }
 };
 
+// 1B. PUBLIC INVITE LOOKUP (optionalAuth + rate-limited): Resolve a specific Jackpot Room
+// (including Admin Private / Invite-Only rooms) when a player opens the shared flyer link,
+// scans the flyer QR code, or enters the 6-digit Room PIN directly.
+export const getJackpotInviteByPin = async (req: AuthRequest, res: Response) => {
+  try {
+    const cleanPin = String(req.params.pin || '').replace(/[^0-9]/g, '');
+    if (cleanPin.length < 5 || cleanPin.length > 6) {
+      return res.status(404).json({
+        success: false,
+        code: 'INVITE_NOT_FOUND',
+        message: 'No active Jackpot Room found for this PIN.'
+      });
+    }
+
+    const session = await GameSession.findOne({
+      gamePin: cleanPin,
+      isJackpot: true,
+      state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }
+    }).sort({ createdAt: -1 });
+
+    if (!session || !session.jackpot) {
+      return res.status(404).json({
+        success: false,
+        code: 'INVITE_NOT_FOUND',
+        message: 'No active Jackpot Room found for this PIN.'
+      });
+    }
+
+    const userId = req.userId;
+    const serialized = serializeLiveJackpotRoom(session, userId, { includePinForInvite: true });
+
+    if (session.state !== 'LOBBY' && !serialized.hasJoined) {
+      return res.status(400).json({
+        success: false,
+        code: 'ROOM_ALREADY_STARTED',
+        message: 'This Jackpot Room has already started and new entries are closed.'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      room: serialized
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'getJackpotInviteByPin');
+  }
+};
+
 // 2. PLAYER (protect): Atomically pay entry coins, claim seat, and join Jackpot Room
 export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     const userId = req.userId!;
-    const { nickname: rawNickname, avatar: rawAvatar } = req.body || {};
+    const { nickname: rawNickname, avatar: rawAvatar, gamePin: rawGamePin } = req.body || {};
 
     const user = await User.findById(userId);
     if (!user) {
@@ -220,6 +268,18 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
         success: false,
         message: 'This Jackpot Room has already started or ended.'
       });
+    }
+
+    // Private Invite-Only rooms require proof of the 6-digit Room PIN from the invite flyer/link
+    if (session.jackpot.isPrivate) {
+      const suppliedPin = typeof rawGamePin === 'string' ? rawGamePin.replace(/[^0-9]/g, '') : '';
+      if (!suppliedPin || suppliedPin !== session.gamePin) {
+        return res.status(403).json({
+          success: false,
+          code: 'PRIVATE_INVITE_REQUIRED',
+          message: 'This is a Private Invite-Only Jackpot Room. Please join using the invite flyer link, QR code, or 6-digit Room PIN shared by the Admin.'
+        });
+      }
     }
 
     const entryCost = Math.max(0, Math.floor(session.jackpot.entryCostCoins));
@@ -507,6 +567,7 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     const adminId = req.userId!;
     const {
       title,
+      isPrivate: rawIsPrivate,
       prizeType: rawPrizeType,
       prizeLabel,
       winnerCount,
@@ -536,6 +597,14 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         message: 'Content Creator rooms must use escrow-backed Cash Prizes so winner payouts are 100% guaranteed.'
       });
     }
+
+    if (isCreatorHost && rawIsPrivate === true) {
+      return res.status(403).json({
+        success: false,
+        message: 'Private / Invite-Only rooms are exclusively available for Official Admin Jackpot events.'
+      });
+    }
+    const parsedIsPrivate = !isCreatorHost && Boolean(rawIsPrivate);
 
     if (!title || typeof title !== 'string' || !title.trim() || title.trim().length > MAX_TITLE_LENGTH) {
       return res.status(400).json({ success: false, message: `Title is required and must be under ${MAX_TITLE_LENGTH} characters` });
@@ -732,6 +801,7 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         isJackpot: true,
         jackpot: {
           title: title.trim(),
+          isPrivate: parsedIsPrivate,
           prizeType: requestedPrizeType,
           prizeLabel: resolvedPrizeLabel,
           roomCategory,
@@ -817,12 +887,15 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
     sessionObj.hostDisplayName = adminUser.displayName;
     await registerActiveRoom(gamePin, sessionObj, quiz);
 
-    emitJackpotLiveUpdate(io);
+    if (!parsedIsPrivate) {
+      emitJackpotLiveUpdate(io);
+    }
 
     // Dispatch role-aware ZeptoMail notifications asynchronously so creation returns immediately:
-    // 1. All active non-admin users receive the Player Event Announcement (when notifyPlayers !== false).
+    // 1. For Public rooms only (!parsedIsPrivate), active non-admin users receive the Player Event Announcement (when notifyPlayers !== false).
+    //    Private Invite-Only rooms NEVER send public email blasts or global "New Live Jackpot" PWA pushes.
     // 2. If created by a Jackpot Admin or Content Creator (not Super Admin), Super Admin(s) receive an Oversight Alert.
-    const shouldNotifyPlayers = notifyPlayers !== false;
+    const shouldNotifyPlayers = !parsedIsPrivate && notifyPlayers !== false;
     const creatorIsSuperAdmin = Boolean(adminUser.isSuperAdmin);
     const publicBaseUrl = env.CLIENT_URL.replace(/\/+$/, '');
     const joinUrl = `${publicBaseUrl}/join/jackpot/${gamePin}`;
@@ -914,6 +987,7 @@ export const adminCreateJackpotRoom = async (req: AuthRequest, res: Response) =>
         id: String(session._id),
         gamePin,
         title: session.jackpot!.title,
+        isPrivate: parsedIsPrivate,
         prizeType: requestedPrizeType,
         prizeLabel: session.jackpot!.prizeLabel,
         roomCategory,
@@ -1056,6 +1130,7 @@ export const adminListJackpotRooms = async (req: AuthRequest, res: Response) => 
         id: String(s._id),
         gamePin: s.gamePin,
         title: s.jackpot?.title || 'Jackpot Room',
+        isPrivate: Boolean(s.jackpot?.isPrivate),
         prizeType: s.jackpot?.prizeType || 'cash',
         prizeLabel: s.jackpot?.prizeLabel || '',
         roomCategory: s.jackpot?.roomCategory || 'jackpot',
@@ -1143,6 +1218,7 @@ export const adminGetJackpotRoomDetail = async (req: AuthRequest, res: Response)
         id: String(session._id),
         gamePin: session.gamePin,
         title: session.jackpot.title,
+        isPrivate: Boolean(session.jackpot.isPrivate),
         prizeType: session.jackpot.prizeType || 'cash',
         prizeLabel: session.jackpot.prizeLabel,
         roomCategory: session.jackpot.roomCategory || 'jackpot',
@@ -1283,6 +1359,7 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
 
     const {
       title,
+      isPrivate: rawIsPrivate,
       prizeType: rawPrizeType,
       prizeLabel,
       winnerCount,
@@ -1307,6 +1384,14 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
         message: 'Content Creator rooms must use escrow-backed Cash Prizes.'
       });
     }
+
+    if (isCreatorRoom && rawIsPrivate === true) {
+      return res.status(403).json({
+        success: false,
+        message: 'Private / Invite-Only rooms are exclusively available for Official Admin Jackpot events.'
+      });
+    }
+    const parsedIsPrivate = !isCreatorRoom && (rawIsPrivate !== undefined ? Boolean(rawIsPrivate) : Boolean(existing.jackpot.isPrivate));
 
     if (!title || typeof title !== 'string' || !title.trim() || title.trim().length > MAX_TITLE_LENGTH) {
       return res.status(400).json({ success: false, message: `Title is required and must be under ${MAX_TITLE_LENGTH} characters` });
@@ -1555,6 +1640,7 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
         autoNextDelaySeconds: parsedAutoNextDelay,
         randomizedQuestions,
         'jackpot.title': title.trim(),
+        'jackpot.isPrivate': parsedIsPrivate,
         'jackpot.prizeType': requestedPrizeType,
         'jackpot.prizeLabel': resolvedPrizeLabel,
         'jackpot.winnerCount': parsedWinnerCount,
@@ -1614,6 +1700,7 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
         randomizedQuestions,
         jackpotPatch: {
           title: title.trim(),
+          isPrivate: parsedIsPrivate,
           prizeType: requestedPrizeType,
           prizeLabel: resolvedPrizeLabel,
           winnerCount: parsedWinnerCount,
@@ -1642,6 +1729,7 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
         id: String(updatedSession._id),
         gamePin: updatedSession.gamePin,
         title: updatedSession.jackpot!.title,
+        isPrivate: parsedIsPrivate,
         prizeType: requestedPrizeType,
         prizeLabel: updatedSession.jackpot!.prizeLabel,
         roomCategory: updatedSession.jackpot!.roomCategory || 'jackpot',

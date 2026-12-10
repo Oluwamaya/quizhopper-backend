@@ -163,7 +163,11 @@ export const buildTop5Winners = async (session: any, questions: IQuestion[]): Pr
 };
 
 // Public/player-safe view of a live Jackpot or Creator Prize Room (never includes questions/answers)
-export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) => {
+export const serializeLiveJackpotRoom = (
+  session: any,
+  currentUserId?: string,
+  options?: { includePinForInvite?: boolean }
+) => {
   const players = session.players || [];
   const paidCount = Math.max(session.jackpot?.paidSeatsCount ?? 0, players.length);
   const limit = session.playerLimit || 10;
@@ -174,8 +178,9 @@ export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) =
 
   return {
     id: String(session._id),
-    gamePin: matchedPlayer ? session.gamePin : undefined,
+    gamePin: matchedPlayer || options?.includePinForInvite ? session.gamePin : undefined,
     title: session.jackpot?.title || 'Jackpot Room',
+    isPrivate: Boolean(session.jackpot?.isPrivate),
     prizeType: session.jackpot?.prizeType || 'cash',
     prizeLabel: session.jackpot?.prizeLabel || '',
     roomCategory: session.jackpot?.roomCategory || 'jackpot',

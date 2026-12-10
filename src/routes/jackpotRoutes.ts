@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   getLiveJackpotRooms,
+  getJackpotInviteByPin,
   joinJackpotRoom,
   adminGenerateJackpotQuestions,
   adminCreateJackpotRoom,
@@ -11,12 +12,13 @@ import {
 } from '../controllers/jackpotController';
 import { optionalAuth, protect } from '../middlewares/authMiddleware';
 import { prizeHostProtect } from '../middlewares/adminMiddleware';
-import { aiGenerationLimiter } from '../middlewares/rateLimiters';
+import { aiGenerationLimiter, jackpotInviteLookupLimiter } from '../middlewares/rateLimiters';
 
 const router = Router();
 
-// Player / public live card
+// Player / public live card & direct invite PIN lookup
 router.get('/live', optionalAuth, getLiveJackpotRooms);
+router.get('/invite/:pin', optionalAuth, jackpotInviteLookupLimiter, getJackpotInviteByPin);
 router.post('/:id/join', protect, joinJackpotRoom);
 
 // Admin & Content Creator Jackpot/Prize Room management (strictly scoped to own rooms for non-Super-Admin)
