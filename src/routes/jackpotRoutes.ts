@@ -6,7 +6,8 @@ import {
   adminCreateJackpotRoom,
   adminListJackpotRooms,
   adminGetJackpotRoomDetail,
-  adminCancelJackpotRoom
+  adminCancelJackpotRoom,
+  adminUpdateJackpotRoom
 } from '../controllers/jackpotController';
 import { optionalAuth, protect } from '../middlewares/authMiddleware';
 import { prizeHostProtect } from '../middlewares/adminMiddleware';
@@ -23,6 +24,7 @@ router.post('/admin/generate-ai', protect, prizeHostProtect, aiGenerationLimiter
 router.post('/admin/create', protect, prizeHostProtect, adminCreateJackpotRoom);
 router.get('/admin/rooms', protect, prizeHostProtect, adminListJackpotRooms);
 router.get('/admin/rooms/:id', protect, prizeHostProtect, adminGetJackpotRoomDetail);
+router.put('/admin/rooms/:id', protect, prizeHostProtect, adminUpdateJackpotRoom);
 router.post('/admin/rooms/:id/cancel', protect, prizeHostProtect, adminCancelJackpotRoom);
 
 export default router;

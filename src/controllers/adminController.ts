@@ -255,6 +255,7 @@ const estimatePaystackDepositFeeNaira = (amountNaira: number): number => {
 const extractFinishedOfficialJackpotPrizeNaira = (session: any): number => {
   const jp = session?.jackpot;
   if (!jp) return 0;
+  if (jp.prizeType === 'item') return 0;
   const winners = Array.isArray(jp.winners) ? jp.winners : [];
   if (winners.length === 0) return 0;
 
@@ -270,8 +271,14 @@ const extractFinishedOfficialJackpotPrizeNaira = (session: any): number => {
   }
 
   const label = String(jp.prizeLabel || '').trim();
-  if (/(₦|ngn|naira)/i.test(label) || /^\d[\d,\s]*$/.test(label)) {
+  if (/^\d[\d,\s]*$/.test(label)) {
     const digits = Number(label.replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(digits) && digits > 0) return Math.round(digits);
+  }
+  const currencyMatch = label.match(/(?:₦|ngn|naira)\s*([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*(?:ngn|naira)/i);
+  if (currencyMatch) {
+    const rawNum = (currencyMatch[1] || currencyMatch[2] || '').replace(/,/g, '');
+    const digits = Number(rawNum);
     if (Number.isFinite(digits) && digits > 0) return Math.round(digits);
   }
   return 0;
@@ -380,7 +387,7 @@ const computePartnerRevenueWaterfall = async (config: IAppConfig) => {
       'jackpot.roomCategory': { $ne: 'creator' },
       state: 'FINISHED'
     })
-      .select('jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
+      .select('jackpot.prizeType jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
       .lean(),
     GameSession.find({
       isJackpot: true,
@@ -388,7 +395,7 @@ const computePartnerRevenueWaterfall = async (config: IAppConfig) => {
       state: 'FINISHED',
       finishedAt: { $gte: monthStartUtc }
     })
-      .select('jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
+      .select('jackpot.prizeType jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
       .lean(),
     GameSession.find({
       isJackpot: true,

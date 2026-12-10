@@ -208,6 +208,59 @@ export const registerActiveRoom = async (gamePin: string, sessionObj: any, quizD
   }
 };
 
+// Atomically updates an active LOBBY Jackpot/Creator room's metadata & questions in
+// memory + Redis while preserving already-joined players and rejecting if match started.
+export const syncUpdatedJackpotLobbyRoom = async (
+  io: Server | undefined | null,
+  gamePin: string,
+  patch: {
+    playerLimit: number;
+    autoNext: boolean;
+    autoNextDelaySeconds: number;
+    randomizedQuestions: any[];
+    jackpotPatch: Record<string, any>;
+  },
+  quizDoc?: any
+): Promise<boolean> => {
+  const applied = await withRoomLock(gamePin, async () => {
+    const session = await getActiveSession(gamePin);
+    if (!session) return true; // Not cached in memory yet; DB update is authoritative
+    if (session.state !== 'LOBBY') return false;
+
+    session.playerLimit = patch.playerLimit;
+    session.autoNext = patch.autoNext;
+    session.autoNextDelaySeconds = patch.autoNextDelaySeconds;
+    session.randomizedQuestions = patch.randomizedQuestions;
+    session.jackpot = {
+      ...(session.jackpot || {}),
+      ...patch.jackpotPatch,
+      paidSeatsCount: Math.max(
+        Number(session.jackpot?.paidSeatsCount || 0),
+        Array.isArray(session.players) ? session.players.length : 0
+      )
+    };
+    if (quizDoc) {
+      activeQuizzes[gamePin] = quizDoc;
+    }
+    syncSession(gamePin, session);
+    return true;
+  });
+
+  if (applied && io) {
+    io.to(`room:${gamePin}`).emit('jackpot_room_updated', {
+      gamePin,
+      title: patch.jackpotPatch.title,
+      prizeType: patch.jackpotPatch.prizeType,
+      prizeLabel: patch.jackpotPatch.prizeLabel,
+      entryCostCoins: patch.jackpotPatch.entryCostCoins,
+      playerLimit: patch.playerLimit,
+      totalQuestions: patch.randomizedQuestions.length,
+      scheduledAt: patch.jackpotPatch.scheduledAt || null
+    });
+  }
+  return applied;
+};
+
 // Synchronizes a player who just paid via the atomic HTTP Jackpot join route
 // into the live room cache and broadcasts lobby_update to everyone in the room.
 export const syncPaidJackpotPlayerToActiveRoom = async (

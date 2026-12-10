@@ -45,6 +45,7 @@ export interface IJackpotWinner {
 
 export interface IJackpotMeta {
   title: string;
+  prizeType?: 'cash' | 'item';
   prizeLabel: string;
   roomCategory?: 'jackpot' | 'creator';
   hostHandle?: string;
@@ -134,6 +135,7 @@ const JackpotWinnerSchema = new Schema<IJackpotWinner>({
 
 const JackpotMetaSchema = new Schema<IJackpotMeta>({
   title: { type: String, required: true, maxlength: 120 },
+  prizeType: { type: String, enum: ['cash', 'item'], default: 'cash' },
   prizeLabel: { type: String, required: true, maxlength: 120 },
   roomCategory: { type: String, enum: ['jackpot', 'creator'], default: 'jackpot' },
   hostHandle: { type: String, maxlength: 40 },

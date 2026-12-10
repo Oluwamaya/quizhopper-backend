@@ -176,6 +176,7 @@ export const serializeLiveJackpotRoom = (session: any, currentUserId?: string) =
     id: String(session._id),
     gamePin: matchedPlayer ? session.gamePin : undefined,
     title: session.jackpot?.title || 'Jackpot Room',
+    prizeType: session.jackpot?.prizeType || 'cash',
     prizeLabel: session.jackpot?.prizeLabel || '',
     roomCategory: session.jackpot?.roomCategory || 'jackpot',
     hostHandle: session.jackpot?.hostHandle || '',
