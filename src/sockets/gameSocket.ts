@@ -206,6 +206,54 @@ export const registerActiveRoom = async (gamePin: string, sessionObj: any, quizD
   }
 };
 
+// Atomically updates an active LOBBY Jackpot room in memory + Redis while
+// preserving all currently connected/joined players and broadcasting metadata updates.
+export const syncUpdatedJackpotLobbyRoom = async (
+  io: Server | undefined | null,
+  gamePin: string,
+  updatedSessionDoc: any,
+  quizDoc?: any
+) => {
+  await withRoomLock(gamePin, async () => {
+    const existing = await getActiveSession(gamePin);
+    if (existing && existing.state === 'LOBBY') {
+      existing.playerLimit = updatedSessionDoc.playerLimit;
+      existing.autoNext = Boolean(updatedSessionDoc.autoNext);
+      existing.autoNextDelaySeconds = updatedSessionDoc.autoNextDelaySeconds || 5;
+      existing.jackpot = updatedSessionDoc.jackpot;
+      existing.randomizedQuestions = updatedSessionDoc.randomizedQuestions;
+      syncSession(gamePin, existing);
+    } else if (updatedSessionDoc.state === 'LOBBY') {
+      const freshObj = typeof updatedSessionDoc.toObject === 'function'
+        ? updatedSessionDoc.toObject()
+        : updatedSessionDoc;
+      await setRoomCache(gamePin, freshObj);
+      activeSessions[gamePin] = freshObj;
+    }
+    if (quizDoc) {
+      activeQuizzes[gamePin] = quizDoc;
+    }
+  });
+
+  if (io) {
+    io.to(gamePin).emit('jackpot_room_updated', {
+      gamePin,
+      title: updatedSessionDoc.jackpot?.title,
+      prizeType: updatedSessionDoc.jackpot?.prizeType || 'cash',
+      prizeLabel: updatedSessionDoc.jackpot?.prizeLabel,
+      winnerCount: updatedSessionDoc.jackpot?.winnerCount || 5,
+      prizeBreakdown: updatedSessionDoc.jackpot?.prizeBreakdown || [],
+      entryCostCoins: updatedSessionDoc.jackpot?.entryCostCoins ?? 3,
+      playerLimit: updatedSessionDoc.playerLimit,
+      totalQuestions: updatedSessionDoc.randomizedQuestions?.length || 0,
+      defaultTimeLimit: updatedSessionDoc.jackpot?.defaultTimeLimit ?? 15,
+      autoNext: Boolean(updatedSessionDoc.autoNext),
+      autoNextDelaySeconds: updatedSessionDoc.autoNextDelaySeconds || 5,
+      scheduledAt: updatedSessionDoc.jackpot?.scheduledAt || null
+    });
+  }
+};
+
 // Synchronizes a player who just paid via the atomic HTTP Jackpot join route
 // into the live room cache and broadcasts lobby_update to everyone in the room.
 export const syncPaidJackpotPlayerToActiveRoom = async (

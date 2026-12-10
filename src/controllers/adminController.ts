@@ -167,6 +167,7 @@ const estimatePaystackDepositFeeNaira = (amountNaira: number): number => {
 const extractFinishedOfficialJackpotPrizeNaira = (session: any): number => {
   const jp = session?.jackpot;
   if (!jp) return 0;
+  if (jp.prizeType === 'item') return 0;
   const winners = Array.isArray(jp.winners) ? jp.winners : [];
   if (winners.length === 0) return 0;
 
@@ -182,9 +183,21 @@ const extractFinishedOfficialJackpotPrizeNaira = (session: any): number => {
   }
 
   const label = String(jp.prizeLabel || '').trim();
-  if (/(₦|ngn|naira)/i.test(label) || /^\d[\d,\s]*$/.test(label)) {
-    const digits = Number(label.replace(/[^0-9.]/g, ''));
+  const pureNumeric = label.replace(/[,\s]/g, '');
+  if (/^\d+(\.\d+)?$/.test(pureNumeric)) {
+    const digits = Number(pureNumeric);
     if (Number.isFinite(digits) && digits > 0) return Math.round(digits);
+  }
+  const currencyMatch = label.match(/(?:₦|ngn\s*|naira\s*)(\d[\d,]*(?:\.\d+)?)\s*([km])?\b|(\d[\d,]*(?:\.\d+)?)\s*([km])?\s*(?:ngn|naira)\b/i);
+  if (currencyMatch) {
+    const rawNum = (currencyMatch[1] || currencyMatch[3] || '').replace(/,/g, '');
+    const suffix = (currencyMatch[2] || currencyMatch[4] || '').toLowerCase();
+    let val = parseFloat(rawNum);
+    if (Number.isFinite(val) && val > 0) {
+      if (suffix === 'k') val *= 1000;
+      if (suffix === 'm') val *= 1000000;
+      return Math.round(val);
+    }
   }
   return 0;
 };
@@ -271,7 +284,7 @@ const computePartnerRevenueWaterfall = async (config: IAppConfig) => {
       'jackpot.roomCategory': { $ne: 'creator' },
       state: 'FINISHED'
     })
-      .select('jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
+      .select('jackpot.prizeType jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
       .lean(),
     GameSession.find({
       isJackpot: true,
@@ -279,7 +292,7 @@ const computePartnerRevenueWaterfall = async (config: IAppConfig) => {
       state: 'FINISHED',
       finishedAt: { $gte: monthStartUtc }
     })
-      .select('jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
+      .select('jackpot.prizeType jackpot.winners jackpot.prizeBreakdown jackpot.prizeLabel finishedAt')
       .lean(),
     GameSession.find({
       isJackpot: true,

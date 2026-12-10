@@ -4,6 +4,7 @@ import {
   joinJackpotRoom,
   adminGenerateJackpotQuestions,
   adminCreateJackpotRoom,
+  adminUpdateJackpotRoom,
   adminListJackpotRooms,
   adminGetJackpotRoomDetail,
   adminCancelJackpotRoom
@@ -23,6 +24,7 @@ router.post('/admin/generate-ai', protect, adminProtect, aiGenerationLimiter, ad
 router.post('/admin/create', protect, adminProtect, adminCreateJackpotRoom);
 router.get('/admin/rooms', protect, adminProtect, adminListJackpotRooms);
 router.get('/admin/rooms/:id', protect, adminProtect, adminGetJackpotRoomDetail);
+router.put('/admin/rooms/:id', protect, adminProtect, adminUpdateJackpotRoom);
 router.post('/admin/rooms/:id/cancel', protect, adminProtect, adminCancelJackpotRoom);
 
 export default router;
