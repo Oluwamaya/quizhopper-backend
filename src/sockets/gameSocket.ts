@@ -236,9 +236,10 @@ export const syncUpdatedJackpotLobbyRoom = async (
   });
 
   if (io) {
-    io.to(gamePin).emit('jackpot_room_updated', {
+    io.to(`room:${gamePin}`).emit('jackpot_room_updated', {
       gamePin,
       title: updatedSessionDoc.jackpot?.title,
+      isPrivate: Boolean(updatedSessionDoc.jackpot?.isPrivate),
       prizeType: updatedSessionDoc.jackpot?.prizeType || 'cash',
       prizeLabel: updatedSessionDoc.jackpot?.prizeLabel,
       winnerCount: updatedSessionDoc.jackpot?.winnerCount || 5,

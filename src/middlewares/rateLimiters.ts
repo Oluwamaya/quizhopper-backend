@@ -87,3 +87,14 @@ export const soloStartLimiter = rateLimit({
   keyGenerator: (req: any) => (req.userId ? `u:${req.userId}` : `ip:${String(req.ip || 'unknown')}`),
   message: { success: false, message: 'Too many quiz start requests. Please wait a moment and try again.' }
 });
+
+// Protects direct/private Jackpot invite PIN lookups (/api/jackpot/invite/:pin)
+// against 6-digit PIN enumeration while allowing groups on shared Wi-Fi/NATs to open flyers.
+export const jackpotInviteLookupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: any) => (req.userId ? `u:${req.userId}` : `ip:${String(req.ip || 'unknown')}`),
+  message: { success: false, message: 'Too many invite code lookups. Please wait a few minutes and try again.' }
+});
