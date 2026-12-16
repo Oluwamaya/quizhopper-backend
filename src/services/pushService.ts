@@ -5,6 +5,7 @@ import { GameSession } from '../models/GameSession';
 import { JackpotEntry } from '../models/JackpotEntry';
 import { SoloAttempt } from '../models/SoloModels';
 import { env } from '../config/env';
+import { sendJackpotReminderEmail, sendJackpotRoomUpdatedEmail } from './emailService';
 
 const VAPID_PUBLIC_KEY = env.VAPID_PUBLIC_KEY;
 const VAPID_PRIVATE_KEY = env.VAPID_PRIVATE_KEY;
@@ -310,13 +311,18 @@ export const sendPushToAllSubscribed = async (
   return { recipientUsers: ids.length, sent };
 };
 
-// Notify all paid seat-holders of a Jackpot room (15-min reminder or Live Now kickoff)
+// Notify all paid seat-holders of a Jackpot room (Push + Email in parallel)
 export const notifyJackpotSeatHolders = async (
   sessionId: string,
-  payload: PushPayload
-): Promise<{ seatHolders: number; sent: number }> => {
-  if (!pushConfigured) return { seatHolders: 0, sent: 0 };
-
+  payload: PushPayload,
+  emailMeta?: {
+    stage: '30m' | '10m' | 'start' | 'live';
+    roomTitle: string;
+    prizeLabel: string;
+    gamePin: string;
+    scheduledAt?: Date | string | null;
+  }
+): Promise<{ seatHolders: number; sent: number; emailsSent: number }> => {
   const entries = await JackpotEntry.find({
     gameSession: new mongoose.Types.ObjectId(sessionId),
     status: 'paid'
@@ -325,62 +331,280 @@ export const notifyJackpotSeatHolders = async (
     .lean();
 
   const userIds = entries.map((e) => String(e.user));
-  if (userIds.length === 0) return { seatHolders: 0, sent: 0 };
+  if (userIds.length === 0) return { seatHolders: 0, sent: 0, emailsSent: 0 };
 
-  const { sent } = await sendPushToUsers(userIds, payload, 'jackpotAlerts');
-  return { seatHolders: userIds.length, sent };
+  let sent = 0;
+  if (pushConfigured) {
+    const pushRes = await sendPushToUsers(userIds, payload, 'jackpotAlerts');
+    sent = pushRes.sent;
+  }
+
+  let emailsSent = 0;
+  if (emailMeta) {
+    const users = await User.find({
+      _id: { $in: userIds },
+      status: 'active',
+      email: { $exists: true, $ne: '' }
+    })
+      .select('email displayName')
+      .lean();
+
+    const baseUrl = (env.CLIENT_URL || 'https://www.quizhopper.online').trim().replace(/\/+$/, '');
+    const joinUrl = `${baseUrl}/join/jackpot/${emailMeta.gamePin}`;
+
+    const BATCH = 10;
+    for (let i = 0; i < users.length; i += BATCH) {
+      const slice = users.slice(i, i + BATCH);
+      const results = await Promise.allSettled(
+        slice.map((u: any) =>
+          sendJackpotReminderEmail({
+            to: u.email,
+            name: u.displayName || 'Player',
+            roomTitle: emailMeta.roomTitle,
+            prizeLabel: emailMeta.prizeLabel,
+            gamePin: emailMeta.gamePin,
+            scheduledAt: emailMeta.scheduledAt,
+            stage: emailMeta.stage,
+            joinUrl
+          })
+        )
+      );
+      emailsSent += results.filter((r) => r.status === 'fulfilled' && r.value).length;
+    }
+  }
+
+  return { seatHolders: userIds.length, sent, emailsSent };
+};
+
+// Notify all reserved seat holders when the Admin updates a Jackpot room
+export const notifyJackpotRoomUpdated = async (
+  sessionId: string,
+  meta: {
+    roomTitle: string;
+    prizeLabel: string;
+    gamePin: string;
+    changes: string[];
+  }
+): Promise<{ seatHolders: number; pushSent: number; emailsSent: number }> => {
+  const entries = await JackpotEntry.find({
+    gameSession: new mongoose.Types.ObjectId(sessionId),
+    status: 'paid'
+  })
+    .select('user')
+    .lean();
+
+  const userIds = entries.map((e) => String(e.user));
+  if (userIds.length === 0) return { seatHolders: 0, pushSent: 0, emailsSent: 0 };
+
+  const changeSummary = meta.changes.length > 0 ? meta.changes.slice(0, 3).join(', ') : 'room details';
+  let pushSent = 0;
+  if (pushConfigured) {
+    const pushRes = await sendPushToUsers(
+      userIds,
+      {
+        title: `🔔 Room Updated — ${meta.roomTitle}`,
+        body: `Host updated: ${changeSummary}. Tap to view PIN ${meta.gamePin}.`,
+        url: `/join/jackpot/${meta.gamePin}`,
+        tag: `jackpot-edit-${meta.gamePin}`,
+        renotify: true
+      },
+      'jackpotAlerts'
+    );
+    pushSent = pushRes.sent;
+  }
+
+  let emailsSent = 0;
+  const users = await User.find({
+    _id: { $in: userIds },
+    status: 'active',
+    email: { $exists: true, $ne: '' }
+  })
+    .select('email displayName')
+    .lean();
+
+  const baseUrl = (env.CLIENT_URL || 'https://www.quizhopper.online').trim().replace(/\/+$/, '');
+  const joinUrl = `${baseUrl}/join/jackpot/${meta.gamePin}`;
+
+  const BATCH = 10;
+  for (let i = 0; i < users.length; i += BATCH) {
+    const slice = users.slice(i, i + BATCH);
+    const results = await Promise.allSettled(
+      slice.map((u: any) =>
+        sendJackpotRoomUpdatedEmail({
+          to: u.email,
+          name: u.displayName || 'Player',
+          roomTitle: meta.roomTitle,
+          prizeLabel: meta.prizeLabel,
+          gamePin: meta.gamePin,
+          changes: meta.changes,
+          joinUrl
+        })
+      )
+    );
+    emailsSent += results.filter((r) => r.status === 'fulfilled' && r.value).length;
+  }
+
+  return { seatHolders: userIds.length, pushSent, emailsSent };
 };
 
 // ============================================================================
-// Automated Background Push Scheduler (60s tick)
-//   1) Reserved Jackpot Seat 15-Minute Kickoff Countdown Reminder
-//   2) Daily Challenge & Streak-Saver Reminder (6:00 PM Africa/Lagos)
+// Automated Background Reminder Scheduler (30s tick)
+//   1) Reserved Jackpot Seat 30-min, 10-min & Start-Time Push + Email Alerts
+//   2) Daily Challenge & Streak-Saver Reminder (6:00 PM Africa/Lagos Push)
 // ============================================================================
 let pushSchedulerStarted = false;
 let pushTickRunning = false;
 
 const runJackpotCountdownPushes = async () => {
   const now = new Date();
-  const windowEnd = new Date(now.getTime() + 15 * 60 * 1000);
-  const windowStart = new Date(now.getTime() - 2 * 60 * 1000);
+  const nowMs = now.getTime();
 
-  const upcomingSessions = await GameSession.find({
+  // A) 30-Minute Reminder Window: [now + 15m, now + 32m]
+  const w30Start = new Date(nowMs + 15 * 60 * 1000);
+  const w30End = new Date(nowMs + 32 * 60 * 1000);
+  const due30m = await GameSession.find({
     isJackpot: true,
     state: 'LOBBY',
-    'jackpot.scheduledAt': { $gte: windowStart, $lte: windowEnd },
-    'jackpot.reminder15mPushSent': { $ne: true }
+    'jackpot.scheduledAt': { $gte: w30Start, $lte: w30End },
+    'jackpot.reminder30mSent': { $ne: true }
   })
     .select('_id gamePin jackpot.title jackpot.prizeLabel jackpot.scheduledAt')
     .lean();
 
-  for (const session of upcomingSessions) {
-    // Atomic claim prevents duplicate notifications across restarts/instances
+  for (const session of due30m) {
     const claimed = await GameSession.findOneAndUpdate(
-      { _id: session._id, 'jackpot.reminder15mPushSent': { $ne: true } },
-      { $set: { 'jackpot.reminder15mPushSent': true } },
+      { _id: session._id, 'jackpot.reminder30mSent': { $ne: true } },
+      { $set: { 'jackpot.reminder30mSent': true } },
       { new: true }
     ).lean();
-
     if (!claimed) continue;
 
-    const scheduledMs = session.jackpot?.scheduledAt
-      ? new Date(session.jackpot.scheduledAt).getTime()
-      : now.getTime();
-    const minsLeft = Math.max(1, Math.round((scheduledMs - now.getTime()) / 60000));
+    const scheduledMs = session.jackpot?.scheduledAt ? new Date(session.jackpot.scheduledAt).getTime() : nowMs;
+    const minsLeft = Math.max(16, Math.round((scheduledMs - nowMs) / 60000));
     const title = session.jackpot?.title || 'Live Jackpot Arena';
+    const prizeLabel = session.jackpot?.prizeLabel || 'Cash Jackpot';
 
-    const result = await notifyJackpotSeatHolders(String(session._id), {
-      title: `⏰ ${minsLeft} min to Kickoff — ${title}`,
-      body: `Your reserved Jackpot seat starts soon! Tap to enter lobby PIN ${session.gamePin}.`,
-      url: `/join/jackpot/${session.gamePin}`,
-      tag: `jackpot-15m-${session.gamePin}`,
-      renotify: true,
-      requireInteraction: true
-    });
+    const result = await notifyJackpotSeatHolders(
+      String(session._id),
+      {
+        title: `⏰ ${minsLeft} mins to Kickoff — ${title}`,
+        body: `Your reserved Jackpot seat starts soon! PIN: ${session.gamePin}.`,
+        url: `/join/jackpot/${session.gamePin}`,
+        tag: `jackpot-30m-${session.gamePin}`,
+        renotify: true
+      },
+      {
+        stage: '30m',
+        roomTitle: title,
+        prizeLabel,
+        gamePin: session.gamePin,
+        scheduledAt: session.jackpot?.scheduledAt || null
+      }
+    );
 
     if (result.seatHolders > 0) {
       console.log(
-        `[PushScheduler] 15-min Jackpot reminder sent for PIN ${session.gamePin}: ${result.sent} device(s) across ${result.seatHolders} seat holder(s).`
+        `[ReminderScheduler] 30m Jackpot alert PIN ${session.gamePin}: ${result.sent} push, ${result.emailsSent} email across ${result.seatHolders} seat holder(s).`
+      );
+    }
+  }
+
+  // B) 10-Minute Reminder Window: [now + 2m, now + 11m]
+  const w10Start = new Date(nowMs + 2 * 60 * 1000);
+  const w10End = new Date(nowMs + 11 * 60 * 1000);
+  const due10m = await GameSession.find({
+    isJackpot: true,
+    state: 'LOBBY',
+    'jackpot.scheduledAt': { $gte: w10Start, $lte: w10End },
+    'jackpot.reminder10mSent': { $ne: true }
+  })
+    .select('_id gamePin jackpot.title jackpot.prizeLabel jackpot.scheduledAt')
+    .lean();
+
+  for (const session of due10m) {
+    const claimed = await GameSession.findOneAndUpdate(
+      { _id: session._id, 'jackpot.reminder10mSent': { $ne: true } },
+      { $set: { 'jackpot.reminder10mSent': true, 'jackpot.reminder15mPushSent': true } },
+      { new: true }
+    ).lean();
+    if (!claimed) continue;
+
+    const scheduledMs = session.jackpot?.scheduledAt ? new Date(session.jackpot.scheduledAt).getTime() : nowMs;
+    const minsLeft = Math.max(1, Math.round((scheduledMs - nowMs) / 60000));
+    const title = session.jackpot?.title || 'Live Jackpot Arena';
+    const prizeLabel = session.jackpot?.prizeLabel || 'Cash Jackpot';
+
+    const result = await notifyJackpotSeatHolders(
+      String(session._id),
+      {
+        title: `⚡ ${minsLeft} mins left — ${title}`,
+        body: `Almost time! Open waiting room PIN ${session.gamePin} so you don’t miss Q1!`,
+        url: `/join/jackpot/${session.gamePin}`,
+        tag: `jackpot-10m-${session.gamePin}`,
+        renotify: true,
+        requireInteraction: true
+      },
+      {
+        stage: '10m',
+        roomTitle: title,
+        prizeLabel,
+        gamePin: session.gamePin,
+        scheduledAt: session.jackpot?.scheduledAt || null
+      }
+    );
+
+    if (result.seatHolders > 0) {
+      console.log(
+        `[ReminderScheduler] 10m Jackpot alert PIN ${session.gamePin}: ${result.sent} push, ${result.emailsSent} email across ${result.seatHolders} seat holder(s).`
+      );
+    }
+  }
+
+  // C) Exact Scheduled Kickoff Time Window: [now - 5m, now + 45s]
+  const wStartBegin = new Date(nowMs - 5 * 60 * 1000);
+  const wStartEnd = new Date(nowMs + 45 * 1000);
+  const dueStart = await GameSession.find({
+    isJackpot: true,
+    state: 'LOBBY',
+    'jackpot.scheduledAt': { $gte: wStartBegin, $lte: wStartEnd },
+    'jackpot.scheduledStartAlertSent': { $ne: true }
+  })
+    .select('_id gamePin jackpot.title jackpot.prizeLabel jackpot.scheduledAt')
+    .lean();
+
+  for (const session of dueStart) {
+    const claimed = await GameSession.findOneAndUpdate(
+      { _id: session._id, 'jackpot.scheduledStartAlertSent': { $ne: true } },
+      { $set: { 'jackpot.scheduledStartAlertSent': true } },
+      { new: true }
+    ).lean();
+    if (!claimed) continue;
+
+    const title = session.jackpot?.title || 'Live Jackpot Arena';
+    const prizeLabel = session.jackpot?.prizeLabel || 'Cash Jackpot';
+
+    const result = await notifyJackpotSeatHolders(
+      String(session._id),
+      {
+        title: `🎯 It’s Kickoff Time! — ${title}`,
+        body: `Scheduled start time has arrived! Enter lobby PIN ${session.gamePin} right now.`,
+        url: `/join/jackpot/${session.gamePin}`,
+        tag: `jackpot-start-${session.gamePin}`,
+        renotify: true,
+        requireInteraction: true
+      },
+      {
+        stage: 'start',
+        roomTitle: title,
+        prizeLabel,
+        gamePin: session.gamePin,
+        scheduledAt: session.jackpot?.scheduledAt || null
+      }
+    );
+
+    if (result.seatHolders > 0) {
+      console.log(
+        `[ReminderScheduler] Kickoff alert PIN ${session.gamePin}: ${result.sent} push, ${result.emailsSent} email across ${result.seatHolders} seat holder(s).`
       );
     }
   }
@@ -482,27 +706,24 @@ export const startPushNotificationScheduler = () => {
   if (pushSchedulerStarted) return;
   pushSchedulerStarted = true;
 
-  if (!pushConfigured) {
-    console.log('[PushScheduler] Skipping scheduler — VAPID keys not configured.');
-    return;
-  }
-
-  console.log('[PushScheduler] Initialized (60s scan for 15-min Jackpot Seat alerts & 6 PM WAT Daily Challenge reminders).');
+  console.log('[ReminderScheduler] Initialized (30s scan for 30m/10m/Kickoff Push+Email alerts & Daily Challenge push).');
 
   const tick = async () => {
     if (pushTickRunning) return;
     pushTickRunning = true;
     try {
       await runJackpotCountdownPushes();
-      await runDailyChallengeReminderPushes();
+      if (pushConfigured) {
+        await runDailyChallengeReminderPushes();
+      }
     } catch (err) {
-      console.error('[PushScheduler] Tick error:', err);
+      console.error('[ReminderScheduler] Tick error:', err);
     } finally {
       pushTickRunning = false;
     }
   };
 
-  // Run first scan 15s after boot, then every 60 seconds
-  setTimeout(() => void tick(), 15000).unref();
-  setInterval(() => void tick(), 60 * 1000).unref();
+  // Run first scan 10s after boot, then every 30 seconds
+  setTimeout(() => void tick(), 10000).unref();
+  setInterval(() => void tick(), 30 * 1000).unref();
 };

@@ -65,11 +65,20 @@ export const startSessionCleanupCron = (io: Server) => {
           continue;
         }
 
+        // Standard rooms: anchor idle timeout to Math.max(createdAt, scheduledAt) so
+        // pre-scheduled standard lobbies stay alive until their announced kickoff time.
+        const scheduledMs = session.scheduledAt ? new Date(session.scheduledAt).getTime() : 0;
+        const lobbyAnchorMs = Math.max(
+          session.createdAt.getTime(),
+          Number.isFinite(scheduledMs) ? scheduledMs : 0
+        );
+        const lobbyMinutesPastAnchor = (now.getTime() - lobbyAnchorMs) / (1000 * 60);
+
         let shouldClose = false;
         let reason = '';
 
-        // Case 1: Lobby created but empty for over 30 minutes
-        if (session.state === 'LOBBY' && session.players.length === 0 && ageMinutes >= 30) {
+        // Case 1: Lobby created (and past scheduled kickoff if any) but empty for over 30 minutes
+        if (session.state === 'LOBBY' && session.players.length === 0 && lobbyMinutesPastAnchor >= 30) {
           shouldClose = true;
           reason = 'Lobby remained empty for over 30 minutes';
         }

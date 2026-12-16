@@ -20,7 +20,7 @@ import {
   sendJackpotEventAnnouncementEmail,
   sendJackpotSuperAdminAlertEmail
 } from '../services/emailService';
-import { sendPushToAllSubscribed } from '../services/pushService';
+import { notifyJackpotRoomUpdated, sendPushToAllSubscribed } from '../services/pushService';
 import { env } from '../config/env';
 import {
   forceCloseActiveRoom,
@@ -184,7 +184,36 @@ export const getJackpotInviteByPin = async (req: AuthRequest, res: Response) => 
     }
 
     const userId = req.userId;
-    const serialized = serializeLiveJackpotRoom(session, userId, { includePinForInvite: true });
+    let serialized = serializeLiveJackpotRoom(session, userId, { includePinForInvite: true });
+
+    // Belt-and-suspenders: if userId holds a paid JackpotEntry for this session even if
+    // session.players didn't contain them (e.g. legacy partial state), restore their seat!
+    if (userId && !serialized.hasJoined) {
+      const paidEntry: any = await JackpotEntry.findOne({
+        gameSession: session._id,
+        user: userId,
+        status: 'paid'
+      }).lean();
+      if (paidEntry) {
+        const repairedPlayer = {
+          socketId: '',
+          userId: paidEntry.user,
+          nickname: paidEntry.nickname,
+          avatar: paidEntry.avatar || `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(paidEntry.nickname || 'Player')}`,
+          score: 0,
+          answers: [],
+          totalAnswerTimeMs: 0,
+          joinedAt: paidEntry.createdAt || new Date(),
+          mutedInChat: false
+        };
+        session.players.push(repairedPlayer);
+        await GameSession.updateOne(
+          { _id: session._id, 'players.userId': { $ne: userId } },
+          { $push: { players: repairedPlayer } }
+        );
+        serialized = serializeLiveJackpotRoom(session, userId, { includePinForInvite: true });
+      }
+    }
 
     if (session.state !== 'LOBBY' && !serialized.hasJoined) {
       return res.status(400).json({
@@ -243,10 +272,16 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
           avatar: existingPlayer?.avatar || existingEntry.avatar,
           state: session.state,
           jackpot: {
+            id: String(session._id),
             title: session.jackpot.title,
+            isPrivate: Boolean(session.jackpot.isPrivate),
+            prizeType: session.jackpot.prizeType || 'cash',
             prizeLabel: session.jackpot.prizeLabel,
+            winnerCount: session.jackpot.winnerCount || 5,
+            prizeBreakdown: session.jackpot.prizeBreakdown || [],
             entryCostCoins: session.jackpot.entryCostCoins,
-            playerLimit: session.playerLimit
+            playerLimit: session.playerLimit,
+            scheduledAt: session.jackpot.scheduledAt || null
           }
         });
       }
@@ -450,9 +485,14 @@ export const joinJackpotRoom = async (req: AuthRequest, res: Response) => {
       jackpot: {
         id: String(session._id),
         title: session.jackpot.title,
+        isPrivate: Boolean(session.jackpot.isPrivate),
+        prizeType: session.jackpot.prizeType || 'cash',
         prizeLabel: session.jackpot.prizeLabel,
+        winnerCount: session.jackpot.winnerCount || 5,
+        prizeBreakdown: session.jackpot.prizeBreakdown || [],
         entryCostCoins: entryCost,
-        playerLimit: session.playerLimit
+        playerLimit: session.playerLimit,
+        scheduledAt: session.jackpot.scheduledAt || null
       }
     });
   } catch (error: any) {
@@ -1338,7 +1378,10 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
       setFields['jackpot.scheduledAt'] = parsedScheduledAt;
       const oldMs = existing.jackpot.scheduledAt ? new Date(existing.jackpot.scheduledAt).getTime() : 0;
       if (parsedScheduledAt.getTime() !== oldMs && parsedScheduledAt.getTime() > Date.now()) {
+        setFields['jackpot.reminder30mSent'] = false;
         setFields['jackpot.reminder15mPushSent'] = false;
+        setFields['jackpot.reminder10mSent'] = false;
+        setFields['jackpot.scheduledStartAlertSent'] = false;
         setFields['jackpot.livePushSent'] = false;
       }
     } else {
@@ -1378,10 +1421,45 @@ export const adminUpdateJackpotRoom = async (req: AuthRequest, res: Response) =>
       );
     }
 
+    const changes: string[] = [];
+    if (title.trim() !== existing.jackpot.title) changes.push(`Title → "${title.trim()}"`);
+    if (resolvedPrizeLabel !== existing.jackpot.prizeLabel) changes.push(`Prize → ${resolvedPrizeLabel}`);
+    if (parsedWinnerCount !== (existing.jackpot.winnerCount || 5)) changes.push(`Winners → Top ${parsedWinnerCount}`);
+    if (parsedLimit !== existing.playerLimit) changes.push(`Max Players → ${parsedLimit}`);
+    if (parsedEntryCost !== existing.jackpot.entryCostCoins) changes.push(`Entry Fee → ${parsedEntryCost} Coins`);
+    if (parsedTimer !== existing.jackpot.defaultTimeLimit) changes.push(`Timer → ${parsedTimer}s per Q`);
+    const oldSchedMs = existing.jackpot.scheduledAt ? new Date(existing.jackpot.scheduledAt).getTime() : 0;
+    const newSchedMs = parsedScheduledAt ? parsedScheduledAt.getTime() : 0;
+    if (oldSchedMs !== newSchedMs) {
+      changes.push(
+        parsedScheduledAt
+          ? `Schedule → ${parsedScheduledAt.toLocaleString('en-NG', { timeZone: 'Africa/Lagos', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
+          : 'Schedule → Ready to start anytime'
+      );
+    }
+    if (parsedIsPrivate !== Boolean(existing.jackpot.isPrivate)) {
+      changes.push(parsedIsPrivate ? 'Visibility → Private Invite-Only' : 'Visibility → Public');
+    }
+    if (randomizedQuestions.length !== (existing.randomizedQuestions?.length || 0)) {
+      changes.push(`Questions → ${randomizedQuestions.length} total`);
+    } else if (changes.length === 0) {
+      changes.push('Questions or room settings updated');
+    }
+
     const io = req.app.get('socketio');
     await syncUpdatedJackpotLobbyRoom(io, updatedSession.gamePin, updatedSession, updatedQuizDoc);
     if (!existing.jackpot.isPrivate || !parsedIsPrivate) {
       emitJackpotLiveUpdate(io, true);
+    }
+
+    // Notify every reserved player via BOTH PWA Push and Email when room settings change
+    if (joinedCount > 0 && changes.length > 0) {
+      void notifyJackpotRoomUpdated(String(updatedSession._id), {
+        roomTitle: updatedSession.jackpot.title,
+        prizeLabel: updatedSession.jackpot.prizeLabel,
+        gamePin: updatedSession.gamePin,
+        changes
+      }).catch((notifyErr) => console.error('[JackpotEditNotify] Notification error:', notifyErr));
     }
 
     return res.status(200).json({

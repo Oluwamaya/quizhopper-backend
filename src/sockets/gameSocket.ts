@@ -1,4 +1,5 @@
 import { Server, Socket } from 'socket.io';
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { Quiz } from '../models/Quiz';
 import { User } from '../models/User';
@@ -85,6 +86,15 @@ const clampAutoNextDelay = (val: unknown): number => {
   return Math.min(15, Math.max(3, Math.round(n)));
 };
 
+const sanitizePlayerNickname = (raw: string): string => {
+  return String(raw || '')
+    .replace(/[\u0000-\u001F\u007F<>]/g, '')
+    .trim()
+    .slice(0, 20);
+};
+
+const VALID_LOBBY_MUSIC_REGEX = /^(off|song([1-9]|10)\.mp3)$/i;
+
 const computeOptionCounts = (players: any[], questionIndex: number, options: string[]): number[] => {
   const counts = options.map(() => 0);
   if (!Array.isArray(players) || !options.length) return counts;
@@ -148,8 +158,12 @@ const getActiveSession = async (gamePin: string, requiredState?: string): Promis
   let session = await getRoomCache(gamePin);
   if (!session) {
     const query: any = { gamePin };
-    if (requiredState) query.state = requiredState;
-    const dbSession = await GameSession.findOne(query);
+    if (requiredState) {
+      query.state = requiredState;
+    } else {
+      query.state = { $nin: ['FINISHED', 'CANCELLED'] };
+    }
+    const dbSession = await GameSession.findOne(query).sort({ createdAt: -1 });
     if (dbSession) session = dbSession.toObject();
   }
   if (session) {
@@ -395,10 +409,25 @@ export const setupGameSockets = (io: Server) => {
     // --- HOST HANDLERS ---
 
     // 1. Host creates a game lobby
-    socket.on('host_create_lobby', async ({ quizId, playerLimitTier }: { quizId: string; playerLimitTier?: number }) => {
+    socket.on('host_create_lobby', async ({ quizId, playerLimitTier, scheduledAt }: { quizId: string; playerLimitTier?: number; scheduledAt?: string | null }) => {
       try {
         if (!socket.userId) {
           return socket.emit('error', { message: 'Authentication required to host games' });
+        }
+
+        let parsedScheduledAt: Date | undefined;
+        if (scheduledAt !== undefined && scheduledAt !== null && String(scheduledAt).trim() !== '') {
+          const dt = new Date(scheduledAt);
+          if (Number.isNaN(dt.getTime())) {
+            return socket.emit('error', { message: 'Invalid scheduled start date/time' });
+          }
+          if (dt.getTime() <= Date.now() + 30_000) {
+            return socket.emit('error', { message: 'Scheduled kickoff time must be in the future' });
+          }
+          if (dt.getTime() > Date.now() + 30 * 24 * 60 * 60 * 1000) {
+            return socket.emit('error', { message: 'Standard rooms can be scheduled up to 30 days in advance' });
+          }
+          parsedScheduledAt = dt;
         }
 
         const quiz = await Quiz.findById(quizId);
@@ -498,6 +527,8 @@ export const setupGameSockets = (io: Server) => {
           currentQuestionIndex: 0,
           backgroundMusic: 'off',
           playerLimit,
+          isLocked: false,
+          ...(parsedScheduledAt ? { scheduledAt: parsedScheduledAt } : {}),
           players: []
         });
 
@@ -524,7 +555,9 @@ export const setupGameSockets = (io: Server) => {
           remainingCoins: user.coins,
           chatEnabled: sessionObj.chatEnabled !== false,
           autoNext: Boolean(sessionObj.autoNext),
-          autoNextDelaySeconds: clampAutoNextDelay(sessionObj.autoNextDelaySeconds)
+          autoNextDelaySeconds: clampAutoNextDelay(sessionObj.autoNextDelaySeconds),
+          scheduledAt: sessionObj.scheduledAt || null,
+          isLocked: Boolean(sessionObj.isLocked)
         });
       } catch (err: any) {
         emitSocketError(socket, err, 'host_create_lobby');
@@ -574,16 +607,43 @@ export const setupGameSockets = (io: Server) => {
     // Host changes lobby background music
     socket.on('host_change_lobby_music', async ({ gamePin, lobbyMusic }: { gamePin: string; lobbyMusic: string }) => {
       try {
-        const session = await getActiveSession(gamePin);
+        const session = await getActiveSession(gamePin, 'LOBBY');
         if (!session) return;
+        if (!socket.userId || session.host?.toString() !== socket.userId) {
+          return socket.emit('error', { message: 'Only the room host can change lobby music.' });
+        }
+        const safeTrack = typeof lobbyMusic === 'string' && VALID_LOBBY_MUSIC_REGEX.test(lobbyMusic.trim())
+          ? lobbyMusic.trim()
+          : 'off';
 
-        session.lobbyMusic = lobbyMusic;
+        session.lobbyMusic = safeTrack;
         syncSession(gamePin, session);
 
         // Broadcast to all players in the lobby room
-        io.to(`room:${gamePin}`).emit('lobby_music_changed', { lobbyMusic });
+        io.to(`room:${gamePin}`).emit('lobby_music_changed', { lobbyMusic: safeTrack });
       } catch (e) {
         console.error('Change lobby music error:', e);
+      }
+    });
+
+    // Host locks / unlocks the LOBBY against latecomers before starting
+    socket.on('host_toggle_lock', async ({ gamePin, locked }: { gamePin: string; locked?: boolean }) => {
+      try {
+        const session = await getActiveSession(gamePin, 'LOBBY');
+        if (!session) return;
+        if (!socket.userId || session.host?.toString() !== socket.userId) {
+          return socket.emit('error', { message: 'Only the room host can lock or unlock the lobby.' });
+        }
+        const nextLocked = locked !== undefined ? Boolean(locked) : !Boolean(session.isLocked);
+        session.isLocked = nextLocked;
+        GameSession.updateOne(
+          { _id: session._id },
+          { $set: { isLocked: nextLocked } }
+        ).catch((err) => console.error('DB lock update error:', err));
+        syncSession(gamePin, session);
+        io.to(`room:${gamePin}`).emit('room_lock_changed', { isLocked: nextLocked });
+      } catch (err: any) {
+        emitSocketError(socket, err, 'host_toggle_lock');
       }
     });
 
@@ -594,12 +654,14 @@ export const setupGameSockets = (io: Server) => {
         gamePin,
         backgroundMusic,
         autoNext,
-        autoNextDelaySeconds
+        autoNextDelaySeconds,
+        overrideSchedule
       }: {
         gamePin: string;
         backgroundMusic?: string;
         autoNext?: boolean;
         autoNextDelaySeconds?: number;
+        overrideSchedule?: boolean;
       }) => {
       try {
         const session = await getActiveSession(gamePin, 'LOBBY');
@@ -612,9 +674,11 @@ export const setupGameSockets = (io: Server) => {
           return socket.emit('error', { message: 'Only the host can start this game' });
         }
 
-        // Prevent starting a scheduled Jackpot / Creator event before its scheduled start time
-        if (session.isJackpot && session.jackpot?.scheduledAt) {
-          const scheduledMs = new Date(session.jackpot.scheduledAt).getTime();
+        // Prevent starting a scheduled Jackpot event before its scheduled start time (strict).
+        // For standard rooms, require explicit host confirmation (`overrideSchedule: true`).
+        const effectiveSchedule = session.isJackpot ? session.jackpot?.scheduledAt : session.scheduledAt;
+        if (effectiveSchedule && (session.isJackpot || !overrideSchedule)) {
+          const scheduledMs = new Date(effectiveSchedule).getTime();
           const nowMs = Date.now();
           if (!Number.isNaN(scheduledMs) && scheduledMs > nowMs) {
             const remainingSec = Math.ceil((scheduledMs - nowMs) / 1000);
@@ -694,15 +758,25 @@ export const setupGameSockets = (io: Server) => {
 
         if (session.isJackpot) {
           emitJackpotLiveUpdate(io);
-          // Immediately ping all paid seat-holders off-app that their Jackpot room just went LIVE
-          void notifyJackpotSeatHolders(String(session._id), {
-            title: `🚀 LIVE NOW: ${session.jackpot?.title || 'Jackpot Arena'}`,
-            body: `Your reserved Jackpot match just started! Tap now to jump into PIN ${gamePin}.`,
-            url: `/join/jackpot/${gamePin}`,
-            tag: `jackpot-live-${gamePin}`,
-            renotify: true,
-            requireInteraction: true
-          }).catch((pushErr) => console.error('[JackpotPush] Live kickoff push error:', pushErr));
+          // Immediately ping all paid seat-holders off-app (Push + Email) that their Jackpot room just went LIVE
+          void notifyJackpotSeatHolders(
+            String(session._id),
+            {
+              title: `🚀 LIVE NOW: ${session.jackpot?.title || 'Jackpot Arena'}`,
+              body: `Your reserved Jackpot match just started! Tap now to jump into PIN ${gamePin}.`,
+              url: `/join/jackpot/${gamePin}`,
+              tag: `jackpot-live-${gamePin}`,
+              renotify: true,
+              requireInteraction: true
+            },
+            {
+              stage: 'live',
+              roomTitle: session.jackpot?.title || 'Jackpot Arena',
+              prizeLabel: session.jackpot?.prizeLabel || 'Cash Jackpot',
+              gamePin,
+              scheduledAt: session.jackpot?.scheduledAt || null
+            }
+          ).catch((pushErr) => console.error('[JackpotPush] Live kickoff push error:', pushErr));
         }
 
         // Broadcast to room that the game has started with the 3s prep countdown
@@ -790,32 +864,28 @@ export const setupGameSockets = (io: Server) => {
     // --- PLAYER HANDLERS ---
 
     // 4. Player joins a lobby room
-    socket.on('player_join_lobby', async ({ gamePin, nickname, avatar }: { gamePin: string; nickname: string; avatar: string }) => {
+    socket.on('player_join_lobby', async ({ gamePin, nickname, avatar, rejoinToken }: { gamePin: string; nickname: string; avatar: string; rejoinToken?: string }) => {
       try {
-        if (!gamePin || !nickname || !avatar) {
-          return socket.emit('error', { message: 'Pin, Nickname, and Avatar are required' });
+        const cleanNickname = sanitizePlayerNickname(nickname);
+        if (!gamePin || cleanNickname.length < 2 || !avatar) {
+          return socket.emit('error', { message: 'Pin, valid Nickname (min 2 chars), and Avatar are required' });
         }
 
-        // Outside the lock, on purpose (see confirmSocketAlive above): if this
-        // nickname currently maps to a socket that LOOKS connected per
-        // Socket.IO's cached heartbeat state, actively confirm that in
-        // real time before ever taking the room lock. Only runs when the
-        // in-memory session is already warm, which it always is for a game
-        // that's actually in progress — the only time it's cold is right
-        // after a server restart before anyone's touched the room yet.
         const peekSession = activeSessions[gamePin];
         if (peekSession && peekSession.state !== 'LOBBY') {
-          const trimmedNickname = nickname.trim().toLowerCase();
+          const trimmedNickname = cleanNickname.toLowerCase();
           const peekMatch = peekSession.players.find((p: any) => p.nickname.toLowerCase() === trimmedNickname);
+          if (!peekMatch && !peekSession.isJackpot) {
+            return socket.emit('join_failed', { message: 'This quiz has already started and is now closed to new players.' });
+          }
           if (peekMatch) {
+            if (peekMatch.rejoinToken && rejoinToken !== peekMatch.rejoinToken) {
+              return socket.emit('join_failed', { message: 'This quiz has already started. Only returning players from their original session can rejoin.' });
+            }
             const stillAlive = await confirmSocketAlive(io, peekMatch.socketId);
             if (stillAlive) {
               return socket.emit('join_failed', { message: 'Nickname is already taken by an active player in this game.' });
             }
-            // Confirmed dead — fall through to the lock below, which
-            // re-checks the cheap synchronous flag fresh immediately
-            // before committing, in case someone else reclaimed the seat
-            // in the moment this probe was in flight.
           }
         }
 
@@ -882,23 +952,19 @@ export const setupGameSockets = (io: Server) => {
           // rather than a brand-new join — let them back in regardless of
           // how far the game has progressed, instead of flatly rejecting
           // once it's moved past the lobby.
-          const existingPlayer = session.players.find((p: any) => p.nickname.toLowerCase() === nickname.trim().toLowerCase());
+          const existingPlayer = session.players.find((p: any) => p.nickname.toLowerCase() === cleanNickname.toLowerCase());
           if (existingPlayer) {
             if (session.state === 'LOBBY') {
-              // Still pre-game: a name "slot" isn't claimed to a specific
-              // person yet, so two different people typing the same name
-              // is a real collision, not an assumed reconnect.
               return { status: 'join_failed' as const, message: 'Nickname is already taken. Try another!' };
             }
 
-            // Security-critical: a nickname can only be reclaimed if that
-            // player's connection is genuinely dead. Without this check,
-            // anyone who knows the game pin could type an active player's
-            // nickname and hijack their seat mid-game — their socketId
-            // would get silently overwritten here, and the real player's
-            // next answer submission would fail since it's matched by
-            // socket.id. A live, connected player's seat is never
-            // reclaimable by someone else, full stop.
+            if (existingPlayer.rejoinToken && rejoinToken !== existingPlayer.rejoinToken) {
+              return {
+                status: 'join_failed' as const,
+                message: 'This quiz has already started. Only returning players from their original session can rejoin.'
+              };
+            }
+
             const currentSocket = io.sockets.sockets.get(existingPlayer.socketId);
             if (currentSocket && currentSocket.connected) {
               return { status: 'join_failed' as const, message: 'Nickname is already taken by an active player in this game.' };
@@ -915,7 +981,11 @@ export const setupGameSockets = (io: Server) => {
           }
 
           if (session.state !== 'LOBBY') {
-            return { status: 'error' as const, message: 'This game has already started. Only returning players can rejoin.' };
+            return { status: 'join_failed' as const, message: 'This quiz has already started and is now closed to new players.' };
+          }
+
+          if (session.isLocked) {
+            return { status: 'join_failed' as const, message: 'This quiz lobby has been locked by the host.' };
           }
 
           // Check player count against host's playerLimit tier
@@ -926,11 +996,12 @@ export const setupGameSockets = (io: Server) => {
 
           const newPlayer = {
             socketId: socket.id,
-            nickname: nickname.trim(),
+            nickname: cleanNickname,
             avatar,
             score: 0,
             answers: [],
-            joinedAt: new Date()
+            joinedAt: new Date(),
+            rejoinToken: crypto.randomBytes(18).toString('hex')
           };
 
           session.players.push(newPlayer);
@@ -987,14 +1058,15 @@ export const setupGameSockets = (io: Server) => {
           avatar: p.avatar
         }));
 
-        // Confirm join success and return players list to eliminate join race conditions
+        // Confirm join success and return players list + cryptographic seat token
         socket.emit('join_success', {
           gamePin,
           nickname: newPlayer.nickname,
           avatar: newPlayer.avatar,
           players: playersList,
           chatEnabled,
-          chatMessages
+          chatMessages,
+          rejoinToken: (newPlayer as any).rejoinToken || ''
         });
 
         // Coalesced broadcast of updated players list to room (scales cleanly to 100+ simultaneous joins)
@@ -1353,12 +1425,18 @@ export const setupGameSockets = (io: Server) => {
         isFinalQuestion: session.state === 'SCOREBOARD' && questions.length > 0 && session.currentQuestionIndex + 1 >= questions.length,
         countdownEndsAt: session.state === 'GET_READY' ? (getReadyDeadlines[gamePin] || null) : null,
         chatMessages: session.chatMessages || [],
+        scheduledAt: session.scheduledAt || null,
+        isLocked: Boolean(session.isLocked),
         isJackpot: !!session.isJackpot,
         jackpot: session.isJackpot && session.jackpot
           ? {
               id: String(session._id),
               title: session.jackpot.title,
+              isPrivate: Boolean(session.jackpot.isPrivate),
+              prizeType: session.jackpot.prizeType || 'cash',
               prizeLabel: session.jackpot.prizeLabel,
+              winnerCount: session.jackpot.winnerCount || 5,
+              prizeBreakdown: session.jackpot.prizeBreakdown || [],
               entryCostCoins: session.jackpot.entryCostCoins,
               playerLimit: session.playerLimit,
               scheduledAt: session.jackpot.scheduledAt || null
@@ -1391,7 +1469,7 @@ export const setupGameSockets = (io: Server) => {
     // join/submit-answer — a burst of reconnects (e.g. flaky venue wifi
     // dropping many phones at once) mutates the same in-memory players
     // array and needs the same serialization guarantee.
-    socket.on('player_rejoin', async ({ gamePin, nickname }: { gamePin: string; nickname: string }) => {
+    socket.on('player_rejoin', async ({ gamePin, nickname, rejoinToken }: { gamePin: string; nickname: string; rejoinToken?: string }) => {
       try {
         // Same outside-the-lock real-time probe as player_join_lobby, for
         // the same reason: a 2.5s wait must never happen while holding
@@ -1421,6 +1499,9 @@ export const setupGameSockets = (io: Server) => {
             );
           } else {
             match = session.players.find((p: any) => p.nickname.toLowerCase() === (nickname || '').toLowerCase().trim());
+            if (match && session.state !== 'LOBBY' && match.rejoinToken && rejoinToken !== match.rejoinToken) {
+              return null;
+            }
           }
           if (!match) return null;
 

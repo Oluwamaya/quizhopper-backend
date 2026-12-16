@@ -21,6 +21,7 @@ export interface IPlayer {
   lastAnswerAt?: Date;
   joinedAt: Date;
   mutedInChat?: boolean;
+  rejoinToken?: string;
 }
 
 export interface IJackpotPrizeTier {
@@ -53,7 +54,10 @@ export interface IJackpotMeta {
   paidSeatsCount: number;
   defaultTimeLimit: number;
   scheduledAt?: Date;
+  reminder30mSent?: boolean;
   reminder15mPushSent?: boolean;
+  reminder10mSent?: boolean;
+  scheduledStartAlertSent?: boolean;
   livePushSent?: boolean;
   cancelReason?: string;
   refundProcessedAt?: Date;
@@ -77,6 +81,8 @@ export interface IGameSession extends Document {
   autoNextDelaySeconds: number; // Seconds to show scoreboard before auto-advancing (3-15, default 5)
   isJackpot: boolean;
   jackpot?: IJackpotMeta;
+  scheduledAt?: Date;
+  isLocked?: boolean;
   randomizedQuestions?: IQuestion[];
   createdAt: Date;
   finishedAt?: Date;
@@ -101,7 +107,8 @@ const PlayerSchema = new Schema<IPlayer>({
   totalAnswerTimeMs: { type: Number, default: 0 },
   lastAnswerAt: { type: Date },
   joinedAt: { type: Date, default: Date.now },
-  mutedInChat: { type: Boolean, default: false }
+  mutedInChat: { type: Boolean, default: false },
+  rejoinToken: { type: String }
 });
 
 const JackpotPrizeTierSchema = new Schema<IJackpotPrizeTier>({
@@ -134,7 +141,10 @@ const JackpotMetaSchema = new Schema<IJackpotMeta>({
   paidSeatsCount: { type: Number, default: 0, min: 0 },
   defaultTimeLimit: { type: Number, default: 15, min: 5, max: 120 },
   scheduledAt: { type: Date },
+  reminder30mSent: { type: Boolean, default: false },
   reminder15mPushSent: { type: Boolean, default: false },
+  reminder10mSent: { type: Boolean, default: false },
+  scheduledStartAlertSent: { type: Boolean, default: false },
   livePushSent: { type: Boolean, default: false },
   cancelReason: { type: String },
   refundProcessedAt: { type: Date },
@@ -163,6 +173,8 @@ const GameSessionSchema = new Schema<IGameSession>({
   autoNextDelaySeconds: { type: Number, default: 5, min: 3, max: 15 },
   isJackpot: { type: Boolean, default: false },
   jackpot: { type: JackpotMetaSchema },
+  scheduledAt: { type: Date },
+  isLocked: { type: Boolean, default: false },
   randomizedQuestions: [SessionQuestionSchema],
   createdAt: { type: Date, default: Date.now },
   finishedAt: { type: Date }

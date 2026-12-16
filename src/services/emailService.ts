@@ -919,3 +919,139 @@ export const sendPlatformAnnouncementEmail = async (params: {
     })
   });
 };
+
+export const sendJackpotReminderEmail = async (params: {
+  to: string;
+  name: string;
+  roomTitle: string;
+  prizeLabel: string;
+  gamePin: string;
+  scheduledAt?: Date | string | null;
+  stage: '30m' | '10m' | 'start' | 'live';
+  joinUrl: string;
+}) => {
+  const scheduleText = params.scheduledAt
+    ? new Date(params.scheduledAt).toLocaleString('en-NG', {
+        timeZone: 'Africa/Lagos',
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+    : 'Now';
+
+  let subject = '';
+  let badgeTitle = '';
+  let leadText = '';
+  let calloutTop = '';
+  let calloutMain = '';
+  let accent: EmailAccent = 'amber';
+  let ctaLabel = 'Enter Waiting Room';
+
+  if (params.stage === '30m') {
+    subject = `⏰ 30 mins left: "${params.roomTitle}" starts soon!`;
+    badgeTitle = '30-Minute Event Reminder';
+    leadText = `Your reserved seat in the Jackpot Room <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong> kicks off in <strong style="color:#b45309;">~30 minutes</strong>.`;
+    calloutTop = 'Starts In';
+    calloutMain = '30 Minutes';
+    accent = 'amber';
+  } else if (params.stage === '10m') {
+    subject = `⚡ 10 mins to kickoff: "${params.roomTitle}" (${params.gamePin})`;
+    badgeTitle = '10-Minute Final Call';
+    leadText = `Get ready! Your reserved Jackpot Room <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong> starts in <strong style="color:#b45309;">~10 minutes</strong>. Enter the lobby early so you don’t miss Question #1!`;
+    calloutTop = 'Starting Very Soon';
+    calloutMain = '10 Minutes Left';
+    accent = 'amber';
+  } else if (params.stage === 'start') {
+    subject = `🎯 It's Time! "${params.roomTitle}" starts now (PIN: ${params.gamePin})`;
+    badgeTitle = 'Event Kickoff Time';
+    leadText = `It is kickoff time for <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong>! Join your waiting room right now — the host can start the quiz at any moment.`;
+    calloutTop = 'Kickoff Window Open';
+    calloutMain = 'Join Lobby Now';
+    accent = 'emerald';
+    ctaLabel = 'Join Lobby Now';
+  } else {
+    subject = `🚀 LIVE NOW: "${params.roomTitle}" just started — Join PIN ${params.gamePin}!`;
+    badgeTitle = 'Quiz Started Live';
+    leadText = `The host just started <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong>! Tap below immediately to jump into your live seat.`;
+    calloutTop = 'Quiz Live Now';
+    calloutMain = `PIN: ${params.gamePin}`;
+    accent = 'emerald';
+    ctaLabel = 'Jump Into Live Quiz →';
+  }
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 18px;">${leadText}</p>
+    ${renderHeroCallout(calloutTop, calloutMain, accent, `${params.roomTitle} • ${params.prizeLabel}`)}
+    ${renderDetailsTable([
+      { label: 'Jackpot Room', value: params.roomTitle },
+      { label: 'Prize Pool', value: params.prizeLabel, highlight: 'emerald' },
+      { label: 'Room PIN', value: params.gamePin, highlight: 'indigo' },
+      { label: 'Scheduled Time', value: scheduleText }
+    ])}
+    ${renderButton(params.joinUrl, ctaLabel, accent === 'emerald' ? 'emerald' : 'indigo')}
+    <p style="margin:0;font-size:12px;color:#64748b;">
+      You received this reminder because you reserved a seat in "${escapeHtml(params.roomTitle)}" on Quiz Hopper.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject,
+    html: wrapEmailLayout({
+      title: badgeTitle,
+      bodyHtml,
+      accent,
+      preheader: `${params.roomTitle} (${params.prizeLabel}) — PIN ${params.gamePin}`
+    })
+  });
+};
+
+export const sendJackpotRoomUpdatedEmail = async (params: {
+  to: string;
+  name: string;
+  roomTitle: string;
+  prizeLabel: string;
+  gamePin: string;
+  changes: string[];
+  joinUrl: string;
+}) => {
+  const changesHtml = params.changes.length > 0
+    ? `<ul style="margin:0;padding-left:18px;color:#1e293b;font-size:14px;line-height:1.65;">${params.changes.map((c) => `<li>${escapeHtml(c)}</li>`).join('')}</ul>`
+    : '<p style="margin:0;color:#1e293b;font-size:14px;">Event schedule or room settings were updated by the host.</p>';
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 16px;">The host updated details for the Jackpot Room <strong style="color:#0f172a;">"${escapeHtml(params.roomTitle)}"</strong> where you hold a reserved seat:</p>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#fffbeb;border:1px solid #fde68a;border-left:4px solid #f59e0b;border-radius:12px;margin:0 0 18px;border-collapse:separate;">
+      <tr>
+        <td style="padding:14px 18px;">
+          <p style="margin:0 0 8px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#b45309;">What Changed</p>
+          ${changesHtml}
+        </td>
+      </tr>
+    </table>
+    ${renderDetailsTable([
+      { label: 'Event', value: params.roomTitle },
+      { label: 'Prize Pool', value: params.prizeLabel, highlight: 'emerald' },
+      { label: 'Room PIN', value: params.gamePin, highlight: 'indigo' }
+    ])}
+    ${renderButton(params.joinUrl, 'View Updated Event Room', 'indigo')}
+    <p style="margin:0;font-size:12px;color:#64748b;">
+      Your reserved seat stays locked in automatically. Tap above to review the updated schedule and rules.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `🔔 Updated: "${params.roomTitle}" settings changed (PIN: ${params.gamePin})`,
+    html: wrapEmailLayout({
+      title: 'Event Settings Updated',
+      bodyHtml,
+      accent: 'amber',
+      preheader: `Host updated "${params.roomTitle}" (${params.changes.join(', ') || 'room details'}).`
+    })
+  });
+};
