@@ -175,7 +175,36 @@ export const getJackpotInviteByPin = async (req: AuthRequest, res: Response) => 
     }
 
     const userId = req.userId;
-    const serialized = serializeLiveJackpotRoom(session, userId, { includePinForInvite: true });
+    let serialized = serializeLiveJackpotRoom(session, userId, { includePinForInvite: true });
+
+    // Belt-and-suspenders: if userId holds a paid JackpotEntry for this session even if
+    // session.players didn't contain them (e.g. legacy partial state), restore their seat!
+    if (userId && !serialized.hasJoined) {
+      const paidEntry: any = await JackpotEntry.findOne({
+        gameSession: session._id,
+        user: userId,
+        status: 'paid'
+      }).lean();
+      if (paidEntry) {
+        const repairedPlayer = {
+          socketId: '',
+          userId: paidEntry.user,
+          nickname: paidEntry.nickname,
+          avatar: paidEntry.avatar || `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(paidEntry.nickname || 'Player')}`,
+          score: 0,
+          answers: [],
+          totalAnswerTimeMs: 0,
+          joinedAt: paidEntry.createdAt || new Date(),
+          mutedInChat: false
+        };
+        session.players.push(repairedPlayer);
+        await GameSession.updateOne(
+          { _id: session._id, 'players.userId': { $ne: userId } },
+          { $push: { players: repairedPlayer } }
+        );
+        serialized = serializeLiveJackpotRoom(session, userId, { includePinForInvite: true });
+      }
+    }
 
     if (session.state !== 'LOBBY' && !serialized.hasJoined) {
       return res.status(400).json({

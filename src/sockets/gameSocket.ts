@@ -157,8 +157,12 @@ const getActiveSession = async (gamePin: string, requiredState?: string): Promis
   let session = await getRoomCache(gamePin);
   if (!session) {
     const query: any = { gamePin };
-    if (requiredState) query.state = requiredState;
-    const dbSession = await GameSession.findOne(query);
+    if (requiredState) {
+      query.state = requiredState;
+    } else {
+      query.state = { $nin: ['FINISHED', 'CANCELLED'] };
+    }
+    const dbSession = await GameSession.findOne(query).sort({ createdAt: -1 });
     if (dbSession) session = dbSession.toObject();
   }
   if (session) {
