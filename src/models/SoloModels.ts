@@ -125,3 +125,81 @@ SoloAttemptSchema.index({ guestId: 1, mode: 1 });
 SoloAttemptSchema.index({ mode: 1, dateKey: 1, score: -1, totalAnswerTimeMs: 1 });
 
 export const SoloAttempt = model<ISoloAttempt>('SoloAttempt', SoloAttemptSchema);
+
+// Server-tracked active Solo/Daily Challenge run so answers & timings are graded authoritatively on completion
+export interface ISoloRunQuestionKey {
+  question: string;
+  correctOption: string;
+  timeLimit: number;
+}
+
+export interface ISoloRun extends Document {
+  runId: string;
+  user?: Schema.Types.ObjectId;
+  guestId?: string;
+  mode: 'solo' | 'vs_ai' | 'daily_challenge';
+  dateKey: string;
+  dailySlot?: number;
+  questionKeys: ISoloRunQuestionKey[];
+  startedAt: Date;
+  completedAt?: Date;
+  expiresAt: Date;
+}
+
+const SoloRunQuestionKeySchema = new Schema<ISoloRunQuestionKey>(
+  {
+    question: { type: String, required: true, maxlength: 500 },
+    correctOption: { type: String, required: true, maxlength: 220 },
+    timeLimit: { type: Number, required: true, default: 15 }
+  },
+  { _id: false }
+);
+
+const SoloRunSchema = new Schema<ISoloRun>({
+  runId: { type: String, required: true, unique: true },
+  user: { type: Schema.Types.ObjectId, ref: 'User', index: true },
+  guestId: { type: String, maxlength: 80, index: true },
+  mode: { type: String, enum: ['solo', 'vs_ai', 'daily_challenge'], required: true },
+  dateKey: { type: String, required: true, maxlength: 16 },
+  dailySlot: { type: Number, min: 1, max: 10 },
+  questionKeys: { type: [SoloRunQuestionKeySchema], required: true },
+  startedAt: { type: Date, required: true, default: Date.now },
+  completedAt: { type: Date },
+  expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } }
+});
+
+export const SoloRun = model<ISoloRun>('SoloRun', SoloRunSchema);
+
+// Permanent daily settlement record for Yesterday's Daily Challenge #1 Champion & coin reward
+export interface IDailyChallengeSettlement extends Document {
+  dateKey: string;
+  winnerUser?: Schema.Types.ObjectId;
+  winnerNickname?: string;
+  winnerAvatar?: string;
+  score: number;
+  correctCount: number;
+  questionCount: number;
+  totalAnswerTimeMs: number;
+  dailySlot?: number;
+  coinsAwarded: number;
+  settledAt: Date;
+}
+
+const DailyChallengeSettlementSchema = new Schema<IDailyChallengeSettlement>({
+  dateKey: { type: String, required: true, unique: true, maxlength: 16 },
+  winnerUser: { type: Schema.Types.ObjectId, ref: 'User' },
+  winnerNickname: { type: String, maxlength: 40 },
+  winnerAvatar: { type: String, default: '' },
+  score: { type: Number, default: 0 },
+  correctCount: { type: Number, default: 0 },
+  questionCount: { type: Number, default: 0 },
+  totalAnswerTimeMs: { type: Number, default: 0 },
+  dailySlot: { type: Number },
+  coinsAwarded: { type: Number, default: 0 },
+  settledAt: { type: Date, default: Date.now }
+});
+
+export const DailyChallengeSettlement = model<IDailyChallengeSettlement>(
+  'DailyChallengeSettlement',
+  DailyChallengeSettlementSchema
+);

@@ -40,6 +40,7 @@ export interface IUser extends Document {
   emailVerified: boolean;
   signupIp?: string;
   lastLoginIp?: string;
+  lastLoginAt?: Date;
   lastActiveAt?: Date;
   isPremium: boolean;
   isAdmin: boolean;
@@ -101,6 +102,7 @@ const UserSchema = new Schema<IUser>({
   emailVerified: { type: Boolean, default: true },
   signupIp: { type: String, index: true, maxlength: 64 },
   lastLoginIp: { type: String, maxlength: 64 },
+  lastLoginAt: { type: Date, default: Date.now },
   lastActiveAt: { type: Date, default: Date.now },
   isPremium: { type: Boolean, default: false },
   isAdmin: { type: Boolean, default: false },

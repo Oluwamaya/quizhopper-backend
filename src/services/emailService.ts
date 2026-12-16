@@ -560,6 +560,13 @@ export const sendEmailVerificationEmail = async (params: {
     ${renderCodeBox(params.code)}
     <p style="margin:0 0 12px;font-size:13px;font-weight:700;color:#0f172a;">Option 2 — Verify in one tap:</p>
     ${renderButton(params.verifyLink, 'Verify My Email', 'indigo')}
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#eef2ff;border:1px solid #c7d2fe;border-radius:10px;margin:0 0 16px;border-collapse:separate;">
+      <tr>
+        <td style="padding:12px 14px;font-size:13px;line-height:1.55;color:#312e81;">
+          📱 <strong>Tip for the Best Experience:</strong> After verifying, tap <strong>“Install App”</strong> in your Quiz Hopper menu (or <strong>Add to Home Screen</strong> in your browser) to launch full-screen with instant match &amp; prize alerts.
+        </td>
+      </tr>
+    </table>
     <p style="margin:0;font-size:13px;color:#64748b;">
       This verification code and link expire in <strong style="color:#0f172a;">24 hours</strong>. If you did not create a Quiz Hopper account, you can safely ignore this email.
     </p>`;
@@ -1062,6 +1069,99 @@ export const sendJackpotRoomUpdatedEmail = async (params: {
       bodyHtml,
       accent: 'indigo',
       preheader: `Updated details for "${params.roomTitle}": ${params.changes[0] || 'Review changes'}`
+    })
+  });
+};
+
+export const sendWelcomeEmail = async (params: {
+  to: string;
+  name: string;
+  bonusCoins?: number;
+  dailyWinnerCoins?: number;
+}) => {
+  const appUrl = getPublicAppUrl();
+  const soloUrl = `${appUrl}/solo`;
+  const bonus = Math.max(0, Math.round(params.bonusCoins ?? 10));
+  const dailyCoins = Math.max(0, Math.round(params.dailyWinnerCoins ?? 2));
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Welcome aboard, <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>! 🎉</p>
+    <p style="margin:0 0 16px;">Your Quiz Hopper account is verified and active. You’re ready to host interactive trivia lobbies, race AI opponents, and join live prize arenas.</p>
+    ${bonus > 0 ? renderHeroCallout('Welcome Gift Credited', `+${bonus} Free Coins`, 'emerald', 'Ready to host extra seats, generate AI quizzes & enter Jackpot events') : ''}
+    ${renderDetailsTable([
+      ...(dailyCoins > 0 ? [{ label: 'Daily Challenge #1 Prize', value: `${dailyCoins} Coins Won Daily`, highlight: 'emerald' as const }] : []),
+      { label: 'Free Lobby Hosting', value: 'Up to 5 players Free per quiz' },
+      { label: 'Session Validity', value: 'Verified sign-in stays active for 30 days' }
+    ])}
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#eef2ff;border:1px solid #c7d2fe;border-left:4px solid #4f46e5;border-radius:12px;margin:0 0 20px;border-collapse:separate;">
+      <tr>
+        <td style="padding:16px 18px;">
+          <p style="margin:0 0 8px;font-size:12px;font-weight:800;letter-spacing:0.6px;text-transform:uppercase;color:#3730a3;">📱 Install the Quiz Hopper App for a Better Experience</p>
+          <p style="margin:0 0 8px;font-size:14px;line-height:1.55;color:#1e293b;">
+            For faster full-screen gameplay and instant push notifications when Daily Challenges or Jackpots kick off, install Quiz Hopper right onto your home screen (takes 2 seconds, zero Play Store download):
+          </p>
+          <p style="margin:0 0 4px;font-size:13px;color:#334155;">• <strong>Android / Chrome / Edge:</strong> Open Quiz Hopper &rarr; tap <strong>Install App</strong> in the menu (or browser <em>Add to Home screen</em>).</p>
+          <p style="margin:0;font-size:13px;color:#334155;">• <strong>iPhone / iPad (Safari):</strong> Tap the <strong>Share</strong> icon &rarr; <strong>Add to Home Screen</strong>.</p>
+        </td>
+      </tr>
+    </table>
+    ${renderButton(soloUrl, 'Play Today’s Daily Challenge →', 'indigo')}
+    <p style="margin:0;font-size:12px;color:#64748b;">
+      Tip: Play today’s Daily Challenge — finishing #1 on Today’s Top Players earns free Coins!
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: '🎉 Welcome to Quiz Hopper — Install the App & Start Winning!',
+    html: wrapEmailLayout({
+      title: 'Welcome to Quiz Hopper',
+      bodyHtml,
+      accent: 'indigo',
+      preheader: `Your account is verified${bonus > 0 ? ` (+${bonus} free coins)` : ''}! Install Quiz Hopper on your home screen for the best experience.`
+    })
+  });
+};
+
+export const sendDailyChallengeWinnerEmail = async (params: {
+  to: string;
+  name: string;
+  dateKey: string;
+  score: number;
+  correctCount: number;
+  questionCount: number;
+  coinsAwarded: number;
+  soloUrl: string;
+}) => {
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Congratulations, <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>! 🏆</p>
+    <p style="margin:0 0 18px;">You finished <strong style="color:#047857;">#1 on Today’s Top Players</strong> for the <strong>${escapeHtml(params.dateKey)}</strong> Daily Challenge!</p>
+    ${renderHeroCallout(
+      'Daily Challenge #1 Reward',
+      `+${params.coinsAwarded} Coin${params.coinsAwarded === 1 ? '' : 's'}`,
+      'emerald',
+      'Credited directly to your Quiz Hopper Coins balance'
+    )}
+    ${renderDetailsTable([
+      { label: 'Challenge Date (WAT)', value: params.dateKey },
+      { label: 'Winning Score', value: `${params.score.toLocaleString()} pts`, highlight: 'indigo' },
+      { label: 'Accuracy', value: `${params.correctCount} / ${params.questionCount} correct` },
+      { label: 'Coins Credited', value: `+${params.coinsAwarded} Coins`, highlight: 'emerald' }
+    ])}
+    ${renderButton(params.soloUrl, 'Defend #1 in Today’s Challenge →', 'emerald')}
+    <p style="margin:0;font-size:12px;color:#64748b;">
+      Keep your streak alive — a fresh set of 10 Daily Challenge quizzes is ready today!
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `🏆 You won #1 in Daily Challenge (${params.dateKey}) — +${params.coinsAwarded} Coins Credited!`,
+    html: wrapEmailLayout({
+      title: 'Daily Challenge Champion',
+      bodyHtml,
+      accent: 'emerald',
+      preheader: `You finished #1 on ${params.dateKey} (${params.score.toLocaleString()} pts) and earned +${params.coinsAwarded} Coins!`
     })
   });
 };

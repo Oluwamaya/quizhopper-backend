@@ -196,7 +196,7 @@ setupSupportSockets(io);
 
 // Start inactive session cleanup cron scheduler & Web Push reminder scheduler
 startSessionCleanupCron(io);
-startPushNotificationScheduler();
+startPushNotificationScheduler(io);
 
 // Start server
 server.listen(env.PORT, () => {

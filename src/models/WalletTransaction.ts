@@ -9,6 +9,7 @@ export type WalletTransactionType =
   | 'withdrawal'
   | 'withdrawal_refund'
   | 'signup_bonus'
+  | 'daily_challenge_reward'
   | 'ai_quiz_generation'
   | 'jackpot_entry'
   | 'jackpot_refund'
@@ -50,6 +51,7 @@ const WalletTransactionSchema = new Schema<IWalletTransaction>({
       'withdrawal',
       'withdrawal_refund',
       'signup_bonus',
+      'daily_challenge_reward',
       'ai_quiz_generation',
       'jackpot_entry',
       'jackpot_refund',

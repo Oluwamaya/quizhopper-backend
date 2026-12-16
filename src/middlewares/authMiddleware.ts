@@ -21,6 +21,23 @@ interface JwtPayload {
   iat?: number;
 }
 
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const LAST_ACTIVE_TOUCH_INTERVAL_MS = 15 * 60 * 1000;
+const lastActiveTouchMap = new Map<string, number>();
+
+const touchLastActiveThrottled = (userId: string) => {
+  const now = Date.now();
+  const prev = lastActiveTouchMap.get(userId) || 0;
+  if (now - prev < LAST_ACTIVE_TOUCH_INTERVAL_MS) return;
+  lastActiveTouchMap.set(userId, now);
+  if (lastActiveTouchMap.size > 10000) {
+    // Prevent unbounded growth on long-running single instance
+    lastActiveTouchMap.clear();
+    lastActiveTouchMap.set(userId, now);
+  }
+  User.updateOne({ _id: userId }, { $set: { lastActiveAt: new Date(now) } }).catch(() => {});
+};
+
 // Rejects tokens issued before the user's most recent password reset/change,
 // replaced by a newer login on another device, or belonging to accounts that
 // are suspended / not yet email-verified.
@@ -29,10 +46,11 @@ export const isTokenRevokedByPasswordChange = async (
   tokenIatSeconds?: number,
   tokenSid?: string
 ): Promise<boolean> => {
-  const user = await User.findById(userId).select('passwordChangedAt activeSessionId status emailVerified');
+  const user = await User.findById(userId).select('passwordChangedAt activeSessionId status emailVerified lastLoginAt');
   if (!user) return true;
   if (user.status === 'suspended' || user.status === 'pending' || user.emailVerified === false) return true;
   if (user.activeSessionId && tokenSid !== user.activeSessionId) return true;
+  if (user.lastLoginAt && Date.now() - new Date(user.lastLoginAt).getTime() > THIRTY_DAYS_MS) return true;
   if (!tokenIatSeconds || !user.passwordChangedAt) return false;
   return tokenIatSeconds * 1000 < user.passwordChangedAt.getTime() - 1000;
 };
@@ -87,7 +105,7 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
     // Verify token
     const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
 
-    const user = await User.findById(decoded.id).select('passwordChangedAt activeSessionId status emailVerified');
+    const user = await User.findById(decoded.id).select('passwordChangedAt activeSessionId status emailVerified lastLoginAt');
     if (!user) {
       return res.status(401).json({ success: false, message: 'Account not found. Please log in again.' });
     }
@@ -104,10 +122,18 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
         message: 'You were signed out because your account was logged in on another device.'
       });
     }
+    if (user.lastLoginAt && Date.now() - new Date(user.lastLoginAt).getTime() > THIRTY_DAYS_MS) {
+      return res.status(401).json({
+        success: false,
+        code: 'LOGIN_WINDOW_EXPIRED',
+        message: 'Your 30-day verified login window has expired. Please sign in again.'
+      });
+    }
     if (decoded.iat && user.passwordChangedAt && decoded.iat * 1000 < user.passwordChangedAt.getTime() - 1000) {
       return res.status(401).json({ success: false, message: 'Your password was recently changed. Please log in again.' });
     }
-    
+
+    touchLastActiveThrottled(decoded.id);
     // Attach user credentials to request
     req.userId = decoded.id;
     req.userEmail = decoded.email;
