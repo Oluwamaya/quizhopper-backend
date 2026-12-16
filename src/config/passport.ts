@@ -4,6 +4,7 @@ import { Request } from 'express';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { getGlobalConfig } from '../models/AppConfig';
+import { sendWelcomeEmail } from '../services/emailService';
 import { env } from './env';
 import {
   canonicalizeEmail,
@@ -56,6 +57,7 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
               user.lastLoginIp = clientIp;
               dirty = true;
             }
+            user.lastLoginAt = new Date();
             user.lastActiveAt = new Date();
             if (dirty || true) {
               await user.save();
@@ -87,16 +89,30 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
             user.googleId = profile.id;
             user.email = normalizedEmail;
             user.canonicalEmail = canonical;
+            const wasPendingVerification = user.status === 'pending' || !user.emailVerified;
             user.emailVerified = true;
             if (user.status === 'pending') {
               user.status = 'active';
             }
             if (clientIp) user.lastLoginIp = clientIp;
+            user.lastLoginAt = new Date();
             user.lastActiveAt = new Date();
             if (!user.avatarUrl && profile.photos?.[0]?.value) {
               user.avatarUrl = profile.photos[0].value;
             }
             await user.save();
+            if (wasPendingVerification && user.email) {
+              getGlobalConfig()
+                .then((cfg) =>
+                  sendWelcomeEmail({
+                    to: user!.email,
+                    name: user!.displayName,
+                    bonusCoins: cfg.signupCoinGift,
+                    dailyWinnerCoins: cfg.dailyChallengeWinnerCoins ?? 2
+                  })
+                )
+                .catch(() => {});
+            }
             return done(null, user);
           }
 
@@ -126,6 +142,7 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
             emailVerified: true,
             signupIp: clientIp || undefined,
             lastLoginIp: clientIp || undefined,
+            lastLoginAt: new Date(),
             lastActiveAt: new Date(),
             avatarUrl: profile.photos?.[0]?.value || `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(finalDisplayName)}`,
             isAdmin: isFirstUser,
@@ -145,6 +162,15 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
               description: `Welcome bonus: ${config.signupCoinGift} free hosting coins`,
               status: 'completed'
             });
+          }
+
+          if (user.email) {
+            sendWelcomeEmail({
+              to: user.email,
+              name: user.displayName,
+              bonusCoins: config.signupCoinGift,
+              dailyWinnerCoins: config.dailyChallengeWinnerCoins ?? 2
+            }).catch(() => {});
           }
 
           return done(null, user);

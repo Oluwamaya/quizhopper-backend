@@ -1,13 +1,22 @@
 import { Response } from 'express';
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { User } from '../models/User';
 import { getGlobalConfig } from '../models/AppConfig';
-import { DailyChallengePack, ISoloQuestion, SoloAttempt, SoloTopicCache } from '../models/SoloModels';
+import {
+  DailyChallengePack,
+  DailyChallengeSettlement,
+  ISoloQuestion,
+  SoloAttempt,
+  SoloRun,
+  SoloTopicCache
+} from '../models/SoloModels';
 import { generateQuizQuestions, isAiGenerationConfigured, QuizDifficulty } from '../services/aiQuizService';
 import { getCache, setCache } from '../services/redisService';
 import { getClientIp } from '../utils/authHelpers';
 import { sendServerError } from '../middlewares/errorHandler';
+import { settleYesterdayDailyChallengeWinner } from '../services/dailyChallengeService';
 
 const DAILY_POOL_SIZE = 10;
 const SOLO_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -192,7 +201,9 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
     const clientIp = getClientIp(req);
     const quotaIdentity = userId ? `u:${userId}` : `ip:${clientIp}`;
 
-    const [config, todayPacksCount, dailyLeaderboardRaw, customUsedToday, guestIpSampleCount, guestDailyAttemptsCount] = await Promise.all([
+    void settleYesterdayDailyChallengeWinner(req.app.get('socketio')).catch(() => {});
+
+    const [config, todayPacksCount, dailyLeaderboardRaw, customUsedToday, guestIpSampleCount, guestDailyAttemptsCount, latestSettlement] = await Promise.all([
       getGlobalConfig(),
       DailyChallengePack.countDocuments({ dateKey: todayKey }),
       SoloAttempt.aggregate([
@@ -217,10 +228,15 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
       !userId ? getGuestIpSampleCount(clientIp, todayKey) : Promise.resolve(0),
       !userId && guestId
         ? SoloAttempt.countDocuments({ guestId, mode: 'daily_challenge' })
-        : Promise.resolve(0)
+        : Promise.resolve(0),
+      DailyChallengeSettlement.findOne({ winnerUser: { $exists: true }, coinsAwarded: { $gt: 0 } })
+        .sort({ dateKey: -1 })
+        .select('dateKey winnerNickname winnerAvatar score correctCount questionCount coinsAwarded')
+        .lean()
     ]);
 
     const dailyCustomLimit = Math.max(1, Number(config.soloDailyCustomAiLimit ?? 5));
+    const dailyWinnerCoins = Math.min(20, Math.max(0, Math.round(Number(config.dailyChallengeWinnerCoins ?? 2))));
     const freeDailySampleUsed =
       !userId && (guestDailyAttemptsCount >= 1 || guestIpSampleCount >= MAX_GUEST_SAMPLES_PER_IP_PER_DAY);
 
@@ -304,6 +320,18 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
         playedSlotsToday: personalBest.todayDailyPlayedSlots,
         todayBestScore: personalBest.todayDailyBestScore,
         dailyStreak: personalBest.dailyStreak,
+        winnerCoins: dailyWinnerCoins,
+        yesterdayChampion: latestSettlement
+          ? {
+              dateKey: latestSettlement.dateKey,
+              nickname: latestSettlement.winnerNickname || 'Champion',
+              avatar: latestSettlement.winnerAvatar || '',
+              score: latestSettlement.score,
+              correctCount: latestSettlement.correctCount,
+              questionCount: latestSettlement.questionCount,
+              coinsAwarded: latestSettlement.coinsAwarded
+            }
+          : null,
         leaderboard: dailyLeaderboardRaw.map((row: any, i: number) => ({
           rank: i + 1,
           nickname: row.nickname,
@@ -441,10 +469,28 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
         // Increment generous per-IP daily safety counter (individual device is enforced by guestId attempt record)
         await incrementGuestIpSampleCount(clientIp, todayKey);
 
+        const guestQuestions = sanitizeQuestionsForClient(pack.questions);
+        const guestRunToken = crypto.randomBytes(16).toString('hex');
+        await SoloRun.create({
+          runId: guestRunToken,
+          ...(guestId ? { guestId } : {}),
+          mode: 'daily_challenge',
+          dateKey: todayKey,
+          dailySlot: chosenSlot,
+          questionKeys: guestQuestions.map((q) => ({
+            question: q.question,
+            correctOption: q.correctOption,
+            timeLimit: q.timeLimit
+          })),
+          startedAt: new Date(),
+          expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000)
+        });
+
         const bots = buildAiOpponents(botCount, botSkill);
         return res.status(200).json({
           success: true,
           session: {
+            runToken: guestRunToken,
             mode: 'daily_challenge',
             dateKey: todayKey,
             dailySlot: chosenSlot,
@@ -453,7 +499,7 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
             category: pack.category,
             difficulty: pack.difficulty,
             fromCache,
-            questions: sanitizeQuestionsForClient(pack.questions),
+            questions: guestQuestions,
             bots
           }
         });
@@ -519,11 +565,29 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
         return res.status(500).json({ success: false, message: 'Could not prepare Daily Challenge pack.' });
       }
 
+      const servedQuestions = sanitizeQuestionsForClient(pack.questions);
+      const runToken = crypto.randomBytes(16).toString('hex');
+      await SoloRun.create({
+        runId: runToken,
+        user: req.userId,
+        mode: 'daily_challenge',
+        dateKey: todayKey,
+        dailySlot: chosenSlot,
+        questionKeys: servedQuestions.map((q) => ({
+          question: q.question,
+          correctOption: q.correctOption,
+          timeLimit: q.timeLimit
+        })),
+        startedAt: new Date(),
+        expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000)
+      });
+
       const bots = buildAiOpponents(botCount, botSkill);
 
       return res.status(200).json({
         success: true,
         session: {
+          runToken,
           mode: 'daily_challenge',
           dateKey: todayKey,
           dailySlot: chosenSlot,
@@ -532,7 +596,7 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
           category: pack.category,
           difficulty: pack.difficulty,
           fromCache,
-          questions: sanitizeQuestionsForClient(pack.questions),
+          questions: servedQuestions,
           bots
         }
       });
@@ -644,6 +708,8 @@ export const startSoloGame = async (req: AuthRequest, res: Response) => {
 export const completeSoloGame = async (req: AuthRequest, res: Response) => {
   try {
     const {
+      runToken,
+      answers,
       mode: rawMode,
       dateKey: rawDateKey,
       dailySlot: rawDailySlot,
@@ -666,24 +732,110 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
     const mode: 'solo' | 'vs_ai' | 'daily_challenge' =
       rawMode === 'daily_challenge' ? 'daily_challenge' : rawMode === 'vs_ai' ? 'vs_ai' : 'solo';
     const difficulty: QuizDifficulty = VALID_DIFFICULTIES.includes(rawDifficulty) ? rawDifficulty : 'medium';
-    const questionCount = Math.min(25, Math.max(1, Math.round(Number(rawQuestionCount) || 1)));
-    const correctCount = Math.min(questionCount, Math.max(0, Math.round(Number(rawCorrectCount) || 0)));
-    const maxPossibleScore = questionCount * 1500; // generous sanity cap (base 1000 + streak bonus)
-    const score = Math.min(maxPossibleScore, Math.max(0, Math.round(Number(rawScore) || 0)));
-    const maxStreak = Math.min(questionCount, Math.max(0, Math.round(Number(rawMaxStreak) || 0)));
-    const totalAnswerTimeMs = Math.max(0, Math.round(Number(rawTimeMs) || 0));
+    let questionCount = Math.min(25, Math.max(1, Math.round(Number(rawQuestionCount) || 1)));
+    let correctCount = Math.min(questionCount, Math.max(0, Math.round(Number(rawCorrectCount) || 0)));
+    const maxPossibleScore = questionCount * 1500;
+    let score = Math.min(maxPossibleScore, Math.max(0, Math.round(Number(rawScore) || 0)));
+    let maxStreak = Math.min(questionCount, Math.max(0, Math.round(Number(rawMaxStreak) || 0)));
+    let totalAnswerTimeMs = Math.max(0, Math.round(Number(rawTimeMs) || 0));
     const botCount = Math.min(10, Math.max(0, Math.round(Number(rawBotCount) || 0)));
     const botSkill: BotSkill | undefined = VALID_BOT_SKILLS.includes(rawBotSkill) ? rawBotSkill : undefined;
     const playerRank = Math.max(1, Math.round(Number(rawRank) || 1));
     const topic = typeof rawTopic === 'string' && rawTopic.trim() ? rawTopic.trim().slice(0, 160) : 'Solo Trivia';
     const guestId = typeof rawGuestId === 'string' ? rawGuestId.trim().slice(0, 80) : '';
     const todayKey = getLagosDateKey();
-    const dateKey = mode === 'daily_challenge'
+    let dateKey = mode === 'daily_challenge'
       ? (typeof rawDateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawDateKey) ? rawDateKey : todayKey)
       : todayKey;
-    const dailySlot = mode === 'daily_challenge' && Number(rawDailySlot) >= 1 && Number(rawDailySlot) <= DAILY_POOL_SIZE
+    let dailySlot = mode === 'daily_challenge' && Number(rawDailySlot) >= 1 && Number(rawDailySlot) <= DAILY_POOL_SIZE
       ? Math.round(Number(rawDailySlot))
       : undefined;
+
+    // Authoritative server-side verification for Daily Challenge runs (prevents spoofed #1 coin farming)
+    if (mode === 'daily_challenge') {
+      const cleanToken = typeof runToken === 'string' ? runToken.trim() : '';
+      if (req.userId && (!cleanToken || !Array.isArray(answers))) {
+        return res.status(400).json({
+          success: false,
+          message: 'Verified Daily Challenge run data is required.'
+        });
+      }
+
+      if (cleanToken && Array.isArray(answers)) {
+        const claimedRun = await SoloRun.findOneAndUpdate(
+          {
+            runId: cleanToken,
+            mode: 'daily_challenge',
+            completedAt: { $exists: false },
+            ...(req.userId ? { user: req.userId } : {})
+          },
+          { $set: { completedAt: new Date() } },
+          { new: true }
+        ).lean();
+
+        if (!claimedRun) {
+          return res.status(400).json({
+            success: false,
+            message: 'Daily Challenge session expired or already submitted.'
+          });
+        }
+
+        const keys = claimedRun.questionKeys || [];
+        questionCount = keys.length || questionCount;
+        dateKey = claimedRun.dateKey || dateKey;
+        dailySlot = claimedRun.dailySlot || dailySlot;
+
+        const wallElapsedMs = Math.max(0, Date.now() - new Date(claimedRun.startedAt).getTime());
+        let verifiedScore = 0;
+        let verifiedCorrect = 0;
+        let currentStreak = 0;
+        let verifiedMaxStreak = 0;
+        let verifiedTimeMs = 0;
+
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          const timeLimitMs = (Number(k.timeLimit) || 15) * 1000;
+          const ans = answers.find((a: any) => Number(a?.questionIndex) === i) || answers[i];
+          const picked = typeof ans?.selectedOption === 'string' ? ans.selectedOption.trim() : '';
+
+          if (!picked) {
+            verifiedTimeMs += timeLimitMs;
+            currentStreak = 0;
+            continue;
+          }
+
+          const rawQMs = Number(ans?.timeTakenMs);
+          const qMs = Number.isFinite(rawQMs)
+            ? Math.min(timeLimitMs, Math.max(150, Math.round(rawQMs)))
+            : timeLimitMs;
+          verifiedTimeMs += qMs;
+
+          if (picked === k.correctOption.trim()) {
+            const speedRatio = Math.max(0, 1 - qMs / timeLimitMs);
+            const streakBonus = currentStreak >= 2 ? Math.min(250, currentStreak * 50) : 0;
+            verifiedScore += Math.round(500 + 500 * speedRatio) + streakBonus;
+            verifiedCorrect += 1;
+            currentStreak += 1;
+            if (currentStreak > verifiedMaxStreak) verifiedMaxStreak = currentStreak;
+          } else {
+            currentStreak = 0;
+          }
+        }
+
+        const answeredCount = answers.filter((a: any) => typeof a?.selectedOption === 'string' && a.selectedOption.trim()).length;
+        if (req.userId && answeredCount > 0 && wallElapsedMs < answeredCount * 120) {
+          return res.status(400).json({
+            success: false,
+            message: 'Submission rejected by server timing verification.'
+          });
+        }
+
+        score = verifiedScore;
+        correctCount = verifiedCorrect;
+        maxStreak = verifiedMaxStreak;
+        totalAnswerTimeMs = verifiedTimeMs;
+      }
+    }
 
     let nickname = typeof rawNickname === 'string' && rawNickname.trim() ? rawNickname.trim().slice(0, 32) : 'Player';
     let avatar = typeof rawAvatar === 'string' ? rawAvatar.trim().slice(0, 300) : '';
@@ -750,7 +902,10 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
       isNewPersonalBest,
       previousHighScore,
       newHighScore: Math.max(previousHighScore, score),
-      dailyStreak
+      dailyStreak,
+      verifiedScore: score,
+      verifiedCorrectCount: correctCount,
+      verifiedTotalTimeMs: totalAnswerTimeMs
     });
   } catch (error: any) {
     return sendServerError(res, error, 'completeSoloGame');

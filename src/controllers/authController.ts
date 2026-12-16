@@ -22,7 +22,8 @@ import {
   isEmailConfigured,
   sendEmailVerificationEmail,
   sendPasswordChangedEmail,
-  sendPasswordResetEmail
+  sendPasswordResetEmail,
+  sendWelcomeEmail
 } from '../services/emailService';
 import {
   canonicalizeEmail,
@@ -211,6 +212,7 @@ const serializeAuthUser = (user: any, hasPasswordOverride?: boolean) => ({
   balance: user.balance,
   coins: user.coins || 0,
   salesCount: user.salesCount,
+  lastLoginAt: user.lastLoginAt || user.lastActiveAt || user.createdAt,
   hasGoogle: Boolean(user.googleId),
   ...(hasPasswordOverride !== undefined
     ? { hasPassword: hasPasswordOverride }
@@ -349,6 +351,7 @@ export const register = async (req: Request, res: Response) => {
       emailVerified: isFirstUser,
       signupIp: clientIp || undefined,
       lastLoginIp: clientIp || undefined,
+      lastLoginAt: new Date(),
       lastActiveAt: new Date(),
       avatarUrl: `https://api.dicebear.com/7.x/adventurer/svg?seed=${encodeURIComponent(displayName)}`,
       isAdmin: isFirstUser,
@@ -450,6 +453,7 @@ export const login = async (req: Request, res: Response) => {
     user.email = normalizedEmail;
     if (!user.canonicalEmail) user.canonicalEmail = canonicalizeEmail(normalizedEmail);
     if (clientIp) user.lastLoginIp = clientIp;
+    user.lastLoginAt = new Date();
     user.lastActiveAt = new Date();
     await user.save();
 
@@ -539,11 +543,26 @@ export const verifyEmail = async (req: Request, res: Response) => {
     }
 
     const clientIp = getClientIp(req);
+    const wasPendingVerification = user.status === 'pending' || user.emailVerified === false;
     user.emailVerified = true;
     user.status = 'active';
     if (clientIp) user.lastLoginIp = clientIp;
+    user.lastLoginAt = new Date();
     user.lastActiveAt = new Date();
     await user.save();
+
+    if (wasPendingVerification && user.email) {
+      getGlobalConfig()
+        .then((cfg) =>
+          sendWelcomeEmail({
+            to: user.email,
+            name: user.displayName,
+            bonusCoins: cfg.signupCoinGift,
+            dailyWinnerCoins: cfg.dailyChallengeWinnerCoins ?? 2
+          })
+        )
+        .catch(() => {});
+    }
 
     // Burn single-use verification tokens
     await deleteCache(verifyCodeCacheKey(verifiedEmail));
@@ -1002,6 +1021,12 @@ export const devLogin = async (req: Request, res: Response) => {
           status: 'completed'
         });
       }
+    }
+
+    if (user) {
+      user.lastLoginAt = new Date();
+      user.lastActiveAt = new Date();
+      await user.save();
     }
 
     const token = await sendTokenResponse(user, 200, res, req);

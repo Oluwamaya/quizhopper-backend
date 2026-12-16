@@ -27,6 +27,7 @@ export const serializePublicConfig = (config: IAppConfig) => ({
   signupCoinGift: config.signupCoinGift,
   aiGenerationCoinCost: config.aiGenerationCoinCost,
   soloDailyCustomAiLimit: config.soloDailyCustomAiLimit ?? 5,
+  dailyChallengeWinnerCoins: config.dailyChallengeWinnerCoins ?? 2,
   updatedAt: config.updatedAt
 });
 
@@ -69,6 +70,7 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
       signupCoinGift,
       aiGenerationCoinCost,
       soloDailyCustomAiLimit,
+      dailyChallengeWinnerCoins,
       companyVaultPercent,
       adminRevenueSharePercent
     } = req.body;
@@ -122,6 +124,14 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ success: false, message: 'Solo daily custom AI quiz limit must be between 1 and 100' });
       }
       config.soloDailyCustomAiLimit = parsedLimit;
+    }
+
+    if (dailyChallengeWinnerCoins !== undefined) {
+      const val = Number(dailyChallengeWinnerCoins);
+      if (!Number.isFinite(val) || val < 0 || val > 20) {
+        return res.status(400).json({ success: false, message: 'Daily Challenge winner reward must be between 0 and 20 coins' });
+      }
+      config.dailyChallengeWinnerCoins = Math.round(val);
     }
 
     if (companyVaultPercent !== undefined) {
@@ -550,6 +560,7 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
     const totalNormalCoinsSpent = hostingCoinsSpent + aiCoinsSpent;
     const totalCoinsPurchased = byType.get('buy_coins')?.totalCoins || 0;
     const signupBonusCoins = byType.get('signup_bonus')?.totalCoins || 0;
+    const dailyChallengeRewardCoins = byType.get('daily_challenge_reward')?.totalCoins || 0;
 
     // Separated Jackpot Wallet calculations
     const jackpotGrossCoins = Math.abs(byType.get('jackpot_entry')?.totalCoins || 0);
@@ -577,6 +588,7 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
             totalPaystackDepositsNaira: totalMoneyDeposited,
             totalCoinsPurchased,
             signupBonusCoins,
+            dailyChallengeRewardCoins,
             activeRooms: normalActiveRooms,
             finishedGames: normalFinishedGames
           },
@@ -656,6 +668,7 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
         emailVerified: user.emailVerified !== false,
         signupIp: user.signupIp || '',
         lastLoginIp: user.lastLoginIp || '',
+        lastLoginAt: user.lastLoginAt || user.lastActiveAt || user.createdAt,
         lastActiveAt: user.lastActiveAt || user.createdAt,
         isPremium: user.isPremium,
         isAdmin: Boolean(user.isAdmin || user.isSuperAdmin),

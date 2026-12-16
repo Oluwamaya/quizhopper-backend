@@ -1,11 +1,14 @@
 import webpush from 'web-push';
+import { Server } from 'socket.io';
 import mongoose from 'mongoose';
 import { User, IPushPreferences } from '../models/User';
 import { GameSession } from '../models/GameSession';
 import { JackpotEntry } from '../models/JackpotEntry';
 import { SoloAttempt } from '../models/SoloModels';
+import { getGlobalConfig } from '../models/AppConfig';
 import { env } from '../config/env';
 import { sendJackpotReminderEmail, sendJackpotRoomUpdatedEmail } from './emailService';
+import { settleYesterdayDailyChallengeWinner } from './dailyChallengeService';
 
 const VAPID_PUBLIC_KEY = env.VAPID_PUBLIC_KEY;
 const VAPID_PRIVATE_KEY = env.VAPID_PRIVATE_KEY;
@@ -666,12 +669,21 @@ const runDailyChallengeReminderPushes = async () => {
     }
   }
 
+  let dailyWinnerCoins = 2;
+  try {
+    const cfg = await getGlobalConfig();
+    dailyWinnerCoins = Math.max(0, Math.round(Number(cfg.dailyChallengeWinnerCoins ?? 2)));
+  } catch {}
+  const prizeLine = dailyWinnerCoins > 0
+    ? ` #1 on Today’s Top Players wins ${dailyWinnerCoins} Coin${dailyWinnerCoins === 1 ? '' : 's'}!`
+    : '';
+
   if (streakUsers.length > 0) {
     await sendPushToUsers(
       streakUsers,
       {
         title: '🔥 Protect Your Daily Streak!',
-        body: 'You haven’t played today’s Daily Challenge yet — tap to play 1 of today’s 10 fresh AI quizzes!',
+        body: `You haven’t played today’s Daily Challenge yet — play 1 of today’s 10 fresh quizzes!${prizeLine}`,
         url: '/solo',
         tag: `daily-challenge-${dateKey}`,
         renotify: false
@@ -685,7 +697,7 @@ const runDailyChallengeReminderPushes = async () => {
       regularUsers,
       {
         title: '✨ Today’s 10 Daily AI Quizzes Are Live!',
-        body: 'Test your speed solo or race AI Opponents & climb Today’s Top Players.',
+        body: `Test your speed solo or race AI Opponents & climb Today’s Top Players.${prizeLine}`,
         url: '/solo',
         tag: `daily-challenge-${dateKey}`,
         renotify: false
@@ -702,17 +714,18 @@ const runDailyChallengeReminderPushes = async () => {
   }
 };
 
-export const startPushNotificationScheduler = () => {
+export const startPushNotificationScheduler = (io?: Server) => {
   if (pushSchedulerStarted) return;
   pushSchedulerStarted = true;
 
-  console.log('[ReminderScheduler] Initialized (30s scan for 30m/10m/Kickoff Push+Email alerts & Daily Challenge push).');
+  console.log('[ReminderScheduler] Initialized (30s scan for 30m/10m/Kickoff Push+Email alerts, Daily Challenge #1 settlement & Daily Challenge push).');
 
   const tick = async () => {
     if (pushTickRunning) return;
     pushTickRunning = true;
     try {
       await runJackpotCountdownPushes();
+      await settleYesterdayDailyChallengeWinner(io);
       if (pushConfigured) {
         await runDailyChallengeReminderPushes();
       }
