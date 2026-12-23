@@ -148,8 +148,8 @@ export interface ISoloRun extends Document {
 
 const SoloRunQuestionKeySchema = new Schema<ISoloRunQuestionKey>(
   {
-    question: { type: String, required: true, maxlength: 500 },
-    correctOption: { type: String, required: true, maxlength: 220 },
+    question: { type: String, required: true, maxlength: 600 },
+    correctOption: { type: String, required: true, maxlength: 300 },
     timeLimit: { type: Number, required: true, default: 15 }
   },
   { _id: false }

@@ -94,10 +94,10 @@ const shuffleArray = <T,>(items: T[]): T[] => {
 
 const sanitizeQuestionsForClient = (questions: ISoloQuestion[]) =>
   shuffleArray(questions).map((q) => ({
-    question: q.question,
-    options: shuffleArray(q.options),
-    correctOption: q.correctOption,
-    explanation: q.explanation || '',
+    question: String(q.question || '').trim(),
+    options: shuffleArray(q.options).map((opt) => String(opt || '').trim()),
+    correctOption: String(q.correctOption || '').trim(),
+    explanation: q.explanation ? String(q.explanation).trim() : '',
     timeLimit: q.timeLimit || 15
   }));
 
@@ -207,7 +207,7 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
       getGlobalConfig(),
       DailyChallengePack.countDocuments({ dateKey: todayKey }),
       SoloAttempt.aggregate([
-        { $match: { mode: 'daily_challenge', dateKey: todayKey, user: { $ne: null } } },
+        { $match: { mode: 'daily_challenge', dateKey: todayKey, user: { $ne: null }, score: { $gt: 0 } } },
         { $sort: { score: -1, totalAnswerTimeMs: 1, createdAt: 1 } },
         {
           $group: {
@@ -221,8 +221,7 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
             dailySlot: { $first: '$dailySlot' }
           }
         },
-        { $sort: { score: -1, totalAnswerTimeMs: 1 } },
-        { $limit: 10 }
+        { $sort: { score: -1, totalAnswerTimeMs: 1 } }
       ]),
       userId ? getCustomQuotaUsed(quotaIdentity, todayKey) : Promise.resolve(0),
       !userId ? getGuestIpSampleCount(clientIp, todayKey) : Promise.resolve(0),
@@ -321,6 +320,13 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
         todayBestScore: personalBest.todayDailyBestScore,
         dailyStreak: personalBest.dailyStreak,
         winnerCoins: dailyWinnerCoins,
+        myTodayRank: userId
+          ? (() => {
+              const idx = dailyLeaderboardRaw.findIndex((row: any) => String(row._id) === String(userId));
+              return idx >= 0 ? idx + 1 : null;
+            })()
+          : null,
+        totalTodayPlayers: dailyLeaderboardRaw.length,
         yesterdayChampion: latestSettlement
           ? {
               dateKey: latestSettlement.dateKey,
@@ -332,7 +338,7 @@ export const getSoloSummary = async (req: AuthRequest, res: Response) => {
               coinsAwarded: latestSettlement.coinsAwarded
             }
           : null,
-        leaderboard: dailyLeaderboardRaw.map((row: any, i: number) => ({
+        leaderboard: dailyLeaderboardRaw.slice(0, 10).map((row: any, i: number) => ({
           rank: i + 1,
           nickname: row.nickname,
           avatar: row.avatar,
@@ -722,6 +728,7 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
       totalAnswerTimeMs: rawTimeMs,
       botCount: rawBotCount,
       botSkill: rawBotSkill,
+      botStandings: rawBotStandings,
       playerRank: rawRank,
       beatAllBots,
       nickname: rawNickname,
@@ -795,7 +802,14 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
         for (let i = 0; i < keys.length; i++) {
           const k = keys[i];
           const timeLimitMs = (Number(k.timeLimit) || 15) * 1000;
-          const ans = answers.find((a: any) => Number(a?.questionIndex) === i) || answers[i];
+          const ans =
+            answers.find(
+              (a: any) =>
+                a &&
+                a.questionIndex !== null &&
+                a.questionIndex !== undefined &&
+                Number(a.questionIndex) === i
+            ) || answers[i];
           const picked = typeof ans?.selectedOption === 'string' ? ans.selectedOption.trim() : '';
 
           if (!picked) {
@@ -810,12 +824,12 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
             : timeLimitMs;
           verifiedTimeMs += qMs;
 
-          if (picked === k.correctOption.trim()) {
+          if (picked === String(k.correctOption || '').trim()) {
             const speedRatio = Math.max(0, 1 - qMs / timeLimitMs);
-            const streakBonus = currentStreak >= 2 ? Math.min(250, currentStreak * 50) : 0;
+            currentStreak += 1;
+            const streakBonus = currentStreak >= 2 ? Math.min(250, (currentStreak - 1) * 50) : 0;
             verifiedScore += Math.round(500 + 500 * speedRatio) + streakBonus;
             verifiedCorrect += 1;
-            currentStreak += 1;
             if (currentStreak > verifiedMaxStreak) verifiedMaxStreak = currentStreak;
           } else {
             currentStreak = 0;
@@ -863,6 +877,22 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
       previousHighScore = prevBest?.score || 0;
     }
 
+    // Recompute rank authoritatively against any AI bot standings so client & DB always agree
+    let finalPlayerRank = playerRank;
+    let finalBeatAllBots = Boolean(beatAllBots);
+    if (Array.isArray(rawBotStandings) && rawBotStandings.length > 0) {
+      let betterBots = 0;
+      for (const b of rawBotStandings) {
+        const bScore = Math.max(0, Math.round(Number(b?.score) || 0));
+        const bTime = Math.max(0, Math.round(Number(b?.totalAnswerTimeMs) || 0));
+        if (bScore > score || (bScore === score && bTime < totalAnswerTimeMs)) {
+          betterBots += 1;
+        }
+      }
+      finalPlayerRank = 1 + betterBots;
+      finalBeatAllBots = finalPlayerRank === 1;
+    }
+
     const attempt = await SoloAttempt.create({
       ...(req.userId ? { user: req.userId } : {}),
       ...(guestId ? { guestId } : {}),
@@ -880,8 +910,8 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
       totalAnswerTimeMs,
       botCount,
       ...(botSkill ? { botSkill } : {}),
-      playerRank,
-      beatAllBots: Boolean(beatAllBots)
+      playerRank: finalPlayerRank,
+      beatAllBots: finalBeatAllBots
     });
 
     const isNewPersonalBest = score > previousHighScore && score > 0;
@@ -896,6 +926,22 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
       dailyStreak = computeDailyStreak(dailyDates.filter(Boolean) as string[], todayKey);
     }
 
+    let myDailyRank: number | null = null;
+    let totalDailyPlayers = 0;
+    let todayBestScore = mode === 'daily_challenge' ? score : 0;
+    if (mode === 'daily_challenge' && req.userId) {
+      const rankedToday = await SoloAttempt.aggregate([
+        { $match: { mode: 'daily_challenge', dateKey, user: { $ne: null }, score: { $gt: 0 } } },
+        { $sort: { score: -1, totalAnswerTimeMs: 1, createdAt: 1 } },
+        { $group: { _id: '$user', score: { $first: '$score' }, totalAnswerTimeMs: { $first: '$totalAnswerTimeMs' } } },
+        { $sort: { score: -1, totalAnswerTimeMs: 1 } }
+      ]);
+      totalDailyPlayers = rankedToday.length;
+      const idx = rankedToday.findIndex((r: any) => String(r._id) === String(req.userId));
+      myDailyRank = idx >= 0 ? idx + 1 : null;
+      if (idx >= 0) todayBestScore = rankedToday[idx].score;
+    }
+
     return res.status(201).json({
       success: true,
       attemptId: String(attempt._id),
@@ -905,7 +951,12 @@ export const completeSoloGame = async (req: AuthRequest, res: Response) => {
       dailyStreak,
       verifiedScore: score,
       verifiedCorrectCount: correctCount,
-      verifiedTotalTimeMs: totalAnswerTimeMs
+      verifiedMaxStreak: maxStreak,
+      verifiedTotalTimeMs: totalAnswerTimeMs,
+      verifiedPlayerRank: finalPlayerRank,
+      myDailyRank,
+      totalDailyPlayers,
+      todayBestScore
     });
   } catch (error: any) {
     return sendServerError(res, error, 'completeSoloGame');
