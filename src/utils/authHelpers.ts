@@ -20,6 +20,15 @@ export const getClientIp = (req: Request): string => {
   return trimmed.replace(/^::ffff:/i, '');
 };
 
+export const SUPPORT_CONTACT_EMAIL = env.ZEPTO_MAIL_SUPPORT_EMAIL || 'support@quizhopper.online';
+
+export const formatSuspendedNotice = (reason?: string | null): string => {
+  const clean = typeof reason === 'string' ? reason.trim() : '';
+  return clean
+    ? `Your account has been suspended (${clean}). Please contact ${SUPPORT_CONTACT_EMAIL} for assistance.`
+    : `Your account has been suspended. Please contact ${SUPPORT_CONTACT_EMAIL} for assistance.`;
+};
+
 export const isLoopbackIp = (ip: string): boolean => {
   return !ip || ip === '127.0.0.1' || ip === '::1' || ip === 'localhost';
 };

@@ -179,7 +179,8 @@ export const updatePushPreferences = async (userId: string, partial: Partial<IPu
 export const sendPushNotification = async (
   userId: string,
   payload: PushPayload,
-  category?: PushCategory
+  category?: PushCategory,
+  options?: { allowSuspended?: boolean }
 ): Promise<{ sent: number; failed: number }> => {
   if (!pushConfigured) return { sent: 0, failed: 0 };
 
@@ -188,7 +189,7 @@ export const sendPushNotification = async (
       .select('pushSubscriptions pushPreferences status')
       .lean();
 
-    if (!user || user.status === 'suspended' || !user.pushSubscriptions?.length) {
+    if (!user || (!options?.allowSuspended && user.status === 'suspended') || !user.pushSubscriptions?.length) {
       return { sent: 0, failed: 0 };
     }
 

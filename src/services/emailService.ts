@@ -1155,3 +1155,94 @@ export const sendDailyChallengeWinnerEmail = async (params: {
     })
   });
 };
+
+export const sendAccountSuspendedEmail = async (params: {
+  to: string;
+  name: string;
+  reason: string;
+}) => {
+  const supportEmail = env.ZEPTO_MAIL_SUPPORT_EMAIL || 'support@quizhopper.online';
+  const safeReason = escapeHtml(params.reason.trim() || 'Account safety or policy violation review');
+  const mailtoHref = `mailto:${supportEmail}?subject=${encodeURIComponent('Quiz Hopper Account Suspension Review')}`;
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 16px;">Your Quiz Hopper account has been <strong style="color:#b91c1c;">suspended</strong> by an administrator, and all active sessions have been signed out.</p>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#fef2f2;border:1px solid #fecaca;border-radius:12px;margin:0 0 18px;border-collapse:separate;">
+      <tr>
+        <td style="padding:16px 18px;">
+          <div style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.06em;color:#991b1b;margin:0 0 6px;">
+            Reason for Suspension
+          </div>
+          <div style="font-size:14px;line-height:1.55;font-weight:600;color:#7f1d1d;">
+            ${safeReason}
+          </div>
+        </td>
+      </tr>
+    </table>
+    <p style="margin:0 0 16px;">If you believe this was a mistake or would like to appeal or resolve this issue, please email our support team directly at <a href="mailto:${escapeHtml(supportEmail)}" style="color:#4f46e5;font-weight:700;">${escapeHtml(supportEmail)}</a>.</p>
+    ${renderButton(mailtoHref, `Contact ${supportEmail}`, 'rose')}
+    <p style="margin:0;font-size:12px;color:#64748b;">
+      Include your registered display name or email address so our team can review your account promptly.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: 'Important Notice: Your Quiz Hopper Account Has Been Suspended',
+    html: wrapEmailLayout({
+      title: 'Account Suspended',
+      bodyHtml,
+      accent: 'rose',
+      preheader: `Your Quiz Hopper account was suspended. Reason: ${params.reason.trim()}`
+    }),
+    useSupportSender: true
+  });
+};
+
+export const sendAccountReactivatedEmail = async (params: {
+  to: string;
+  name: string;
+  note?: string;
+}) => {
+  const supportEmail = env.ZEPTO_MAIL_SUPPORT_EMAIL || 'support@quizhopper.online';
+  const loginUrl = `${getPublicAppUrl()}/login`;
+  const cleanNote = typeof params.note === 'string' ? params.note.trim() : '';
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 16px;">Good news — your Quiz Hopper account has been <strong style="color:#047857;">reactivated</strong> and is now back in good standing.</p>
+    ${
+      cleanNote
+        ? `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#ecfdf5;border:1px solid #a7f3d0;border-radius:12px;margin:0 0 18px;border-collapse:separate;">
+            <tr>
+              <td style="padding:14px 16px;">
+                <div style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.06em;color:#065f46;margin:0 0 5px;">
+                  Note from Support / Admin
+                </div>
+                <div style="font-size:14px;line-height:1.5;font-weight:600;color:#064e3b;">
+                  ${escapeHtml(cleanNote)}
+                </div>
+              </td>
+            </tr>
+          </table>`
+        : ''
+    }
+    ${renderButton(loginUrl, 'Sign In to Quiz Hopper →', 'emerald')}
+    <p style="margin:0;font-size:12px;color:#64748b;">
+      Questions or need assistance? Reach our team anytime at <a href="mailto:${escapeHtml(supportEmail)}" style="color:#4f46e5;font-weight:700;">${escapeHtml(supportEmail)}</a>.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: 'Your Quiz Hopper Account Has Been Reactivated',
+    html: wrapEmailLayout({
+      title: 'Account Reactivated',
+      bodyHtml,
+      accent: 'emerald',
+      preheader: 'Your Quiz Hopper account is active again. Sign in to continue playing!'
+    }),
+    useSupportSender: true
+  });
+};
