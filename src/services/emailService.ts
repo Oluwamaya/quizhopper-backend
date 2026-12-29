@@ -1256,3 +1256,61 @@ export const sendAccountReactivatedEmail = async (params: {
     useSupportSender: true
   });
 };
+
+export const sendAccountDeletionCodeEmail = async (params: {
+  to: string;
+  name: string;
+  code: string;
+}) => {
+  const supportEmail = env.ZEPTO_MAIL_SUPPORT_EMAIL || 'support@quizhopper.online';
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 16px;">You requested to permanently delete your Quiz Hopper account. Enter this 6-digit verification code on your Profile page to confirm deletion (expires in <strong>15 minutes</strong>):</p>
+    ${renderCodeBox(params.code)}
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#fef2f2;border:1px solid #fecaca;border-radius:12px;margin:0 0 16px;border-collapse:separate;">
+      <tr>
+        <td style="padding:14px 16px;font-size:13px;line-height:1.55;color:#991b1b;">
+          <strong>Warning:</strong> Deleting your account permanently removes your profile, logs you out immediately, and forfeits any remaining coins. If you did not request this, ignore this email and secure your account or write to <a href="mailto:${escapeHtml(supportEmail)}" style="color:#b91c1c;font-weight:700;">${escapeHtml(supportEmail)}</a>.
+        </td>
+      </tr>
+    </table>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: `${params.code} — Quiz Hopper Account Deletion Verification Code`,
+    html: wrapEmailLayout({
+      title: 'Confirm Account Deletion',
+      bodyHtml,
+      accent: 'rose',
+      preheader: `Your 6-digit account deletion code is ${params.code}. Expires in 15 minutes.`
+    }),
+    useSupportSender: true
+  });
+};
+
+export const sendAccountDeletedEmail = async (params: {
+  to: string;
+  name: string;
+}) => {
+  const supportEmail = env.ZEPTO_MAIL_SUPPORT_EMAIL || 'support@quizhopper.online';
+  const bodyHtml = `
+    <p style="margin:0 0 14px;">Hi <strong style="color:#0f172a;">${escapeHtml(params.name)}</strong>,</p>
+    <p style="margin:0 0 16px;">Your Quiz Hopper account has been <strong>permanently deleted</strong> as requested. Your personal profile details, saved payout preferences, and push notification subscriptions have been removed, and all active sessions have been signed out.</p>
+    <p style="margin:0;font-size:13px;line-height:1.55;color:#475569;">
+      If you did not authorize this deletion or need help with past records, please contact our support team immediately at <a href="mailto:${escapeHtml(supportEmail)}" style="color:#4f46e5;font-weight:700;">${escapeHtml(supportEmail)}</a>.
+    </p>`;
+
+  return sendEmail({
+    to: params.to,
+    toName: params.name,
+    subject: 'Your Quiz Hopper Account Has Been Deleted',
+    html: wrapEmailLayout({
+      title: 'Account Deleted',
+      bodyHtml,
+      accent: 'rose',
+      preheader: 'Confirmation that your Quiz Hopper account and profile data were removed.'
+    }),
+    useSupportSender: true
+  });
+};

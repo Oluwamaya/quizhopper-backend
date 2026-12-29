@@ -9,6 +9,7 @@ import { env } from './env';
 import {
   canonicalizeEmail,
   checkSignupIpEligibility,
+  computeDeletedEmailHash,
   getClientIp
 } from '../utils/authHelpers';
 
@@ -124,6 +125,9 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
 
           const config = await getGlobalConfig();
           const isFirstUser = (await User.countDocuments()) === 0;
+          const deletedHash = canonical ? computeDeletedEmailHash(canonical) : '';
+          const previouslyDeleted = deletedHash ? await User.exists({ deletedCanonicalHash: deletedHash }) : null;
+          const effectiveSignupBonus = previouslyDeleted ? 0 : config.signupCoinGift;
           let baseName = (profile.displayName || normalizedEmail.split('@')[0] || 'User').trim().slice(0, 26);
           if (baseName.length < 2) baseName = 'Player';
 
@@ -149,19 +153,19 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
             isSuperAdmin: isFirstUser,
             isPremium: false,
             balance: 0,
-            coins: config.signupCoinGift,
+            coins: effectiveSignupBonus,
             paidCoins: 0,
-            bonusCoins: config.signupCoinGift,
+            bonusCoins: effectiveSignupBonus,
             salesCount: 0
           });
 
-          if (config.signupCoinGift > 0) {
+          if (effectiveSignupBonus > 0) {
             await WalletTransaction.create({
               user: user._id,
               type: 'signup_bonus',
-              coinsChange: config.signupCoinGift,
+              coinsChange: effectiveSignupBonus,
               amountMoney: 0,
-              description: `Welcome bonus: ${config.signupCoinGift} free hosting coins`,
+              description: `Welcome bonus: ${effectiveSignupBonus} free hosting coins`,
               status: 'completed'
             });
           }
@@ -170,7 +174,7 @@ if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
             sendWelcomeEmail({
               to: user.email,
               name: user.displayName,
-              bonusCoins: config.signupCoinGift,
+              bonusCoins: effectiveSignupBonus,
               dailyWinnerCoins: config.dailyChallengeWinnerCoins ?? 2
             }).catch(() => {});
           }

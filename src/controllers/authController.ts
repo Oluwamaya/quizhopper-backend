@@ -1,9 +1,12 @@
 import { Request, Response } from 'express';
+import mongoose from 'mongoose';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
+import { GameSession } from '../models/GameSession';
+import { JackpotEntry } from '../models/JackpotEntry';
 import { getGlobalConfig } from '../models/AppConfig';
 import {
   registerSubscription,
@@ -20,6 +23,8 @@ import { emitAdminTransaction, emitForceLogout, emitWalletUpdate } from '../util
 import { sendServerError } from '../middlewares/errorHandler';
 import {
   isEmailConfigured,
+  sendAccountDeletedEmail,
+  sendAccountDeletionCodeEmail,
   sendEmailVerificationEmail,
   sendPasswordChangedEmail,
   sendPasswordResetEmail,
@@ -28,8 +33,10 @@ import {
 import {
   canonicalizeEmail,
   checkSignupIpEligibility,
+  computeDeletedEmailHash,
   formatSuspendedNotice,
-  getClientIp
+  getClientIp,
+  SUPPORT_CONTACT_EMAIL
 } from '../utils/authHelpers';
 
 const JWT_SECRET = env.JWT_SECRET;
@@ -387,6 +394,9 @@ export const register = async (req: Request, res: Response) => {
 
     const isFirstUser = (await User.countDocuments()) === 0;
     const config = await getGlobalConfig();
+    const deletedHash = canonical ? computeDeletedEmailHash(canonical) : '';
+    const previouslyDeleted = deletedHash ? await User.exists({ deletedCanonicalHash: deletedHash }) : null;
+    const effectiveSignupBonus = previouslyDeleted ? 0 : config.signupCoinGift;
 
     const user = await User.create({
       displayName: displayName.trim(),
@@ -404,19 +414,19 @@ export const register = async (req: Request, res: Response) => {
       isSuperAdmin: isFirstUser,
       isPremium: false,
       balance: 0,
-      coins: config.signupCoinGift,
+      coins: effectiveSignupBonus,
       paidCoins: 0,
-      bonusCoins: config.signupCoinGift,
+      bonusCoins: effectiveSignupBonus,
       salesCount: 0
     });
 
-    if (config.signupCoinGift > 0) {
+    if (effectiveSignupBonus > 0) {
       await WalletTransaction.create({
         user: user._id,
         type: 'signup_bonus',
-        coinsChange: config.signupCoinGift,
+        coinsChange: effectiveSignupBonus,
         amountMoney: 0,
-        description: `Welcome bonus: ${config.signupCoinGift} free hosting coins`,
+        description: `Welcome bonus: ${effectiveSignupBonus} free hosting coins`,
         status: 'completed'
       });
     }
@@ -562,6 +572,9 @@ export const registerCreator = async (req: Request, res: Response) => {
 
     const isFirstUser = (await User.countDocuments()) === 0;
     const config = await getGlobalConfig();
+    const deletedHash = canonical ? computeDeletedEmailHash(canonical) : '';
+    const previouslyDeleted = deletedHash ? await User.exists({ deletedCanonicalHash: deletedHash }) : null;
+    const effectiveSignupBonus = previouslyDeleted ? 0 : config.signupCoinGift;
 
     const user = await User.create({
       displayName: displayName.trim(),
@@ -585,19 +598,19 @@ export const registerCreator = async (req: Request, res: Response) => {
       creatorBio: cleanBio || undefined,
       isPremium: false,
       balance: 0,
-      coins: config.signupCoinGift,
+      coins: effectiveSignupBonus,
       paidCoins: 0,
-      bonusCoins: config.signupCoinGift,
+      bonusCoins: effectiveSignupBonus,
       salesCount: 0
     });
 
-    if (config.signupCoinGift > 0) {
+    if (effectiveSignupBonus > 0) {
       await WalletTransaction.create({
         user: user._id,
         type: 'signup_bonus',
-        coinsChange: config.signupCoinGift,
+        coinsChange: effectiveSignupBonus,
         amountMoney: 0,
-        description: `Creator welcome bonus: ${config.signupCoinGift} free hosting coins`,
+        description: `Creator welcome bonus: ${effectiveSignupBonus} free hosting coins`,
         status: 'completed'
       });
     }
@@ -640,7 +653,7 @@ export const login = async (req: Request, res: Response) => {
     }
 
     const user = await findUserByEmailCaseInsensitive(email, true);
-    if (!user) {
+    if (!user || user.status === 'deleted') {
       return res.status(401).json({ success: false, message: 'Invalid email or password' });
     }
 
@@ -790,7 +803,7 @@ export const verifyEmail = async (req: Request, res: Response) => {
           sendWelcomeEmail({
             to: user.email,
             name: user.displayName,
-            bonusCoins: cfg.signupCoinGift,
+            bonusCoins: Number(user.bonusCoins || 0),
             dailyWinnerCoins: cfg.dailyChallengeWinnerCoins ?? 2
           })
         )
@@ -1519,5 +1532,313 @@ export const buyCoins = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     return sendServerError(res, error, 'buyCoins');
+  }
+};
+
+const deleteCodeCacheKey = (userId: string) => `acctdel:code:${userId}`;
+
+// Checks treasury, escrow, role, and active-room invariants before allowing self-serve account deletion.
+const checkAccountDeletionEligibility = async (user: any): Promise<{ ok: true } | { ok: false; status: number; code: string; message: string }> => {
+  if (!user || user.status === 'deleted') {
+    return { ok: false, status: 404, code: 'ACCOUNT_NOT_FOUND', message: 'Account not found.' };
+  }
+  if (user.isAdmin || user.isSuperAdmin) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'ADMIN_DELETE_BLOCKED',
+      message: 'Admin accounts cannot be self-deleted. Ask a Super Admin to demote the account first.'
+    };
+  }
+  if (user.status === 'suspended') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'SUSPENDED_DELETE_BLOCKED',
+      message: `Suspended accounts cannot be self-deleted. Please contact ${SUPPORT_CONTACT_EMAIL} for assistance.`
+    };
+  }
+
+  if (Number(user.balance || 0) > 0.009) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'BALANCE_NOT_EMPTY',
+      message: `You still have ₦${Number(user.balance).toLocaleString('en-NG', { minimumFractionDigits: 2 })} in your wallet. Please clear or withdraw your balance (or contact ${SUPPORT_CONTACT_EMAIL}) before deleting your account.`
+    };
+  }
+
+  const WithdrawalModel = mongoose.models.Withdrawal;
+  if (WithdrawalModel) {
+    const pendingWd = await WithdrawalModel.exists({
+      user: user._id,
+      status: { $in: ['pending_approval', 'processing'] }
+    });
+    if (pendingWd) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'PENDING_WITHDRAWAL',
+        message: 'You have a pending or processing bank withdrawal. Please wait until it settles before deleting your account.'
+      };
+    }
+  }
+
+  const activeHostedRoom = await GameSession.exists({
+    host: user._id,
+    state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }
+  });
+  if (activeHostedRoom) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'ACTIVE_HOST_ROOM',
+      message: 'You currently have an open or active hosted quiz room. Please close or finish that room before deleting your account.'
+    };
+  }
+
+  const activePaidEntries = await JackpotEntry.find({
+    user: user._id,
+    status: 'paid'
+  })
+    .select('gameSession')
+    .lean();
+
+  if (activePaidEntries.length > 0) {
+    const sessionIds = activePaidEntries.map((entry) => entry.gameSession);
+    const liveJackpotWithSeat = await GameSession.exists({
+      _id: { $in: sessionIds },
+      state: { $in: ['LOBBY', 'GET_READY', 'QUESTION_ACTIVE', 'SCOREBOARD'] }
+    });
+    if (liveJackpotWithSeat) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'ACTIVE_JACKPOT_ENTRY',
+        message: 'You hold a reserved seat in an upcoming or live prize room. Wait for that event to finish (or cancel/refund) before deleting your account.'
+      };
+    }
+  }
+
+  return { ok: true };
+};
+
+// Request 6-digit email verification code before deleting a passwordless (Google Sign-In) account
+export const requestDeleteAccountCode = async (req: AuthRequest, res: Response) => {
+  try {
+    const user = await User.findById(req.userId).select('+password');
+    const eligibility = await checkAccountDeletionEligibility(user);
+    if (!eligibility.ok) {
+      return res.status(eligibility.status).json({
+        success: false,
+        code: eligibility.code,
+        message: eligibility.message
+      });
+    }
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Account not found.' });
+    }
+    if (user.password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Confirm account deletion using your current account password.'
+      });
+    }
+
+    const rawCode = crypto.randomInt(100000, 1000000).toString();
+    const codeHash = hashSecret(rawCode);
+    await setCache(
+      deleteCodeCacheKey(String(user._id)),
+      JSON.stringify({ codeHash, attempts: 0 }),
+      RESET_TTL_SECONDS
+    );
+
+    const emailResult = await sendAccountDeletionCodeEmail({
+      to: user.email,
+      name: user.displayName || 'Player',
+      code: rawCode
+    });
+
+    if (!env.isProduction && !emailResult.sent) {
+      console.log('\n======================================================');
+      console.log(`ACCOUNT DELETION OTP FOR: ${user.email}`);
+      console.log(`6-Digit Code: ${rawCode}`);
+      console.log('======================================================\n');
+    }
+
+    return res.status(200).json({
+      success: true,
+      emailSent: emailResult.sent,
+      message: emailResult.sent
+        ? `A 6-digit deletion confirmation code was sent to ${user.email}.`
+        : 'Verification code generated (email delivery is not configured in this environment).',
+      ...(!env.isProduction && !emailResult.sent ? { devCode: rawCode } : {})
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'requestDeleteAccountCode');
+  }
+};
+
+// Self-serve account deletion with strong re-auth, treasury/escrow checks, PII erasure, and session revocation
+export const deleteAccount = async (req: AuthRequest, res: Response) => {
+  try {
+    const {
+      currentPassword,
+      verificationCode,
+      confirmText,
+      forfeitCoinsAcknowledged
+    } = req.body || {};
+
+    if (typeof confirmText !== 'string' || confirmText.trim() !== 'DELETE') {
+      return res.status(400).json({
+        success: false,
+        message: 'Type DELETE in all caps to confirm permanent account deletion.'
+      });
+    }
+
+    const user = await User.findById(req.userId).select('+password');
+    const eligibility = await checkAccountDeletionEligibility(user);
+    if (!eligibility.ok) {
+      return res.status(eligibility.status).json({
+        success: false,
+        code: eligibility.code,
+        message: eligibility.message
+      });
+    }
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Account not found.' });
+    }
+
+    if (Number(user.coins || 0) > 0 && forfeitCoinsAcknowledged !== true) {
+      return res.status(400).json({
+        success: false,
+        code: 'COINS_FORFEIT_REQUIRED',
+        message: `Please confirm that you understand your remaining ${user.coins} coins will be permanently forfeited.`
+      });
+    }
+
+    // Strict re-authentication before destructive action
+    if (user.password) {
+      if (!currentPassword || typeof currentPassword !== 'string') {
+        return res.status(400).json({ success: false, message: 'Current password is required to delete your account.' });
+      }
+      const isMatch = await bcrypt.compare(currentPassword, user.password);
+      if (!isMatch) {
+        return res.status(401).json({ success: false, message: 'Incorrect current password.' });
+      }
+    } else {
+      if (!verificationCode || typeof verificationCode !== 'string') {
+        return res.status(400).json({
+          success: false,
+          message: 'A 6-digit email verification code is required to delete a Google-linked account.'
+        });
+      }
+      const key = deleteCodeCacheKey(String(user._id));
+      const storedRaw = await getCache(key);
+      if (!storedRaw) {
+        return res.status(400).json({
+          success: false,
+          message: 'Verification code expired or not requested. Please request a new code.'
+        });
+      }
+      let stored: { codeHash: string; attempts: number };
+      try {
+        stored = JSON.parse(storedRaw);
+      } catch {
+        await deleteCache(key);
+        return res.status(400).json({ success: false, message: 'Invalid verification state. Please request a new code.' });
+      }
+      if (stored.attempts >= MAX_CODE_ATTEMPTS) {
+        await deleteCache(key);
+        return res.status(429).json({
+          success: false,
+          message: 'Too many invalid verification attempts. Please request a new code.'
+        });
+      }
+      const providedHash = hashSecret(verificationCode.trim());
+      if (!timingSafeEqualHex(providedHash, stored.codeHash)) {
+        stored.attempts += 1;
+        await setCache(key, JSON.stringify(stored), RESET_TTL_SECONDS);
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid 6-digit verification code. Please check your email and try again.'
+        });
+      }
+      await deleteCache(key);
+    }
+
+    const originalEmail = user.email;
+    const originalName = user.displayName || 'Player';
+    const deletedHash = user.canonicalEmail
+      ? computeDeletedEmailHash(user.canonicalEmail)
+      : (originalEmail ? computeDeletedEmailHash(originalEmail) : undefined);
+
+    const anonymizedEmail = `deleted_${String(user._id)}_${Date.now()}@deleted.quizhopper.invalid`;
+
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          displayName: 'Deleted User',
+          email: anonymizedEmail,
+          status: 'deleted',
+          emailVerified: false,
+          deletedAt: new Date(),
+          ...(deletedHash ? { deletedCanonicalHash: deletedHash } : {}),
+          activeSessionId: crypto.randomBytes(16).toString('hex'),
+          coins: 0,
+          paidCoins: 0,
+          bonusCoins: 0,
+          isPremium: false,
+          isAdmin: false,
+          isSuperAdmin: false,
+          isCreator: false,
+          pushSubscriptions: [],
+          savedBankAccounts: []
+        },
+        $unset: {
+          canonicalEmail: 1,
+          googleId: 1,
+          password: 1,
+          passwordChangedAt: 1,
+          phone: 1,
+          avatarUrl: 1,
+          signupIp: 1,
+          lastLoginIp: 1,
+          creatorHandle: 1,
+          creatorSocialPlatform: 1,
+          creatorSocialUrl: 1,
+          creatorBio: 1,
+          transactionPinHash: 1,
+          transactionPinSetAt: 1,
+          suspensionReason: 1,
+          suspendedAt: 1
+        }
+      }
+    );
+
+    emitForceLogout(req.app.get('socketio'), String(user._id), {
+      code: 'ACCOUNT_DELETED',
+      message: 'Your Quiz Hopper account has been permanently deleted.'
+    });
+
+    res.cookie('token', 'none', {
+      expires: new Date(Date.now() + 10 * 1000),
+      httpOnly: true
+    });
+
+    if (originalEmail && !originalEmail.endsWith('@deleted.quizhopper.invalid')) {
+      sendAccountDeletedEmail({
+        to: originalEmail,
+        name: originalName
+      }).catch(() => {});
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Your Quiz Hopper account has been permanently deleted.'
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'deleteAccount');
   }
 };

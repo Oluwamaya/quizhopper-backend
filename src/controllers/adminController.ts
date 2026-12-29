@@ -892,16 +892,14 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
 export const getPlatformUsers = async (req: AuthRequest, res: Response) => {
   try {
     const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
-    let query = {};
+    const query: Record<string, any> = { status: { $ne: 'deleted' } };
 
     if (search) {
       const safePattern = escapeRegex(search);
-      query = {
-        $or: [
-          { displayName: { $regex: safePattern, $options: 'i' } },
-          { email: { $regex: safePattern, $options: 'i' } }
-        ]
-      };
+      query.$or = [
+        { displayName: { $regex: safePattern, $options: 'i' } },
+        { email: { $regex: safePattern, $options: 'i' } }
+      ];
     }
 
     const users = await User.find(query).sort({ createdAt: -1 });

@@ -49,7 +49,7 @@ export const isTokenRevokedByPasswordChange = async (
 ): Promise<boolean> => {
   const user = await User.findById(userId).select('passwordChangedAt activeSessionId status emailVerified lastLoginAt');
   if (!user) return true;
-  if (user.status === 'suspended' || user.status === 'pending' || user.emailVerified === false) return true;
+  if (user.status === 'deleted' || user.status === 'suspended' || user.status === 'pending' || user.emailVerified === false) return true;
   if (user.activeSessionId && tokenSid !== user.activeSessionId) return true;
   if (user.lastLoginAt && Date.now() - new Date(user.lastLoginAt).getTime() > THIRTY_DAYS_MS) return true;
   if (!tokenIatSeconds || !user.passwordChangedAt) return false;
@@ -107,8 +107,8 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
     const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
 
     const user = await User.findById(decoded.id).select('passwordChangedAt activeSessionId status suspensionReason emailVerified lastLoginAt');
-    if (!user) {
-      return res.status(401).json({ success: false, message: 'Account not found. Please log in again.' });
+    if (!user || user.status === 'deleted') {
+      return res.status(401).json({ success: false, code: 'ACCOUNT_DELETED', message: 'This account is no longer active. Please log in or create a new account.' });
     }
     if (user.status === 'suspended') {
       return res.status(403).json({ success: false, code: 'ACCOUNT_SUSPENDED', message: formatSuspendedNotice(user.suspensionReason) });
