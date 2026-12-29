@@ -640,22 +640,48 @@ export const getPlatformStats = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// Retrieve users list with search filter
+// Retrieve users list with search + status filter and per-status breakdown counts
 export const getPlatformUsers = async (req: AuthRequest, res: Response) => {
   try {
     const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
-    const query: Record<string, any> = { status: { $ne: 'deleted' } };
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
+    const statusFilter = ['all', 'active', 'pending', 'suspended', 'deleted'].includes(rawStatus) ? rawStatus : 'all';
 
+    const baseQuery: Record<string, any> = {};
     if (search) {
       const safePattern = escapeRegex(search);
-      query.$or = [
+      baseQuery.$or = [
         { displayName: { $regex: safePattern, $options: 'i' } },
         { email: { $regex: safePattern, $options: 'i' } }
       ];
     }
 
-    const users = await User.find(query).sort({ createdAt: -1 });
-    return res.status(200).json({ success: true, count: users.length, users });
+    const listQuery: Record<string, any> = { ...baseQuery };
+    if (statusFilter !== 'all') {
+      listQuery.status = statusFilter;
+    }
+
+    const [users, allCount, activeCount, pendingCount, suspendedCount, deletedCount] = await Promise.all([
+      User.find(listQuery).sort({ createdAt: -1 }),
+      User.countDocuments({}),
+      User.countDocuments({ $or: [{ status: 'active' }, { status: { $exists: false } }] }),
+      User.countDocuments({ status: 'pending' }),
+      User.countDocuments({ status: 'suspended' }),
+      User.countDocuments({ status: 'deleted' })
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      count: users.length,
+      statusCounts: {
+        all: allCount,
+        active: activeCount,
+        pending: pendingCount,
+        suspended: suspendedCount,
+        deleted: deletedCount
+      },
+      users
+    });
   } catch (error: any) {
     return sendServerError(res, error, 'getPlatformUsers');
   }
@@ -692,6 +718,7 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
         emailVerified: user.emailVerified !== false,
         suspensionReason: user.suspensionReason || '',
         suspendedAt: user.suspendedAt || null,
+        deletedAt: user.deletedAt || null,
         signupIp: user.signupIp || '',
         lastLoginIp: user.lastLoginIp || '',
         lastLoginAt: user.lastLoginAt || user.lastActiveAt || user.createdAt,
@@ -736,6 +763,12 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
     const existingTarget = await User.findById(targetUserId).select('balance status email displayName suspensionReason');
     if (!existingTarget) {
       return res.status(404).json({ success: false, message: 'Target user not found' });
+    }
+    if (existingTarget.status === 'deleted') {
+      return res.status(400).json({
+        success: false,
+        message: 'Deleted accounts have been permanently anonymized and cannot be modified or reactivated.'
+      });
     }
 
     const cleanReason = typeof suspensionReason === 'string' ? suspensionReason.trim().slice(0, 400) : '';
