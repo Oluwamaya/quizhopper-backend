@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Request } from 'express';
 import { User } from '../models/User';
 import { env } from '../config/env';
@@ -59,6 +60,14 @@ export const canonicalizeEmail = (email: string): string => {
   }
 
   return `${local}@${domain}`;
+};
+
+// One-way HMAC hash used to detect if a canonical email previously belonged
+// to a deleted account (prevents delete -> re-register signup bonus farming
+// without retaining plaintext PII).
+export const computeDeletedEmailHash = (canonicalOrRawEmail: string): string => {
+  const canonical = canonicalizeEmail(canonicalOrRawEmail);
+  return crypto.createHmac('sha256', env.JWT_SECRET).update(`deleted:${canonical}`).digest('hex');
 };
 
 // Prevents automated account-farming floods from a single IP address while

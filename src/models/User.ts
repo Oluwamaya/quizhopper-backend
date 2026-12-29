@@ -15,7 +15,7 @@ export interface IPushPreferences {
   announcements: boolean;
 }
 
-export type UserStatus = 'pending' | 'active' | 'suspended';
+export type UserStatus = 'pending' | 'active' | 'suspended' | 'deleted';
 
 export interface IUser extends Document {
   displayName: string;
@@ -32,6 +32,8 @@ export interface IUser extends Document {
   suspensionReason?: string;
   suspendedAt?: Date;
   reactivatedAt?: Date;
+  deletedAt?: Date;
+  deletedCanonicalHash?: string;
   signupIp?: string;
   lastLoginIp?: string;
   lastLoginAt?: Date;
@@ -71,11 +73,13 @@ const UserSchema = new Schema<IUser>({
   activeSessionId: { type: String, maxlength: 64 },
   // Defaults preserve backward compatibility for existing accounts in DB;
   // new email/password signups explicitly set status='pending', emailVerified=false.
-  status: { type: String, enum: ['pending', 'active', 'suspended'], default: 'active', index: true },
+  status: { type: String, enum: ['pending', 'active', 'suspended', 'deleted'], default: 'active', index: true },
   emailVerified: { type: Boolean, default: true },
   suspensionReason: { type: String, trim: true, maxlength: 400 },
   suspendedAt: { type: Date },
   reactivatedAt: { type: Date },
+  deletedAt: { type: Date },
+  deletedCanonicalHash: { type: String, index: true, sparse: true, maxlength: 128 },
   signupIp: { type: String, index: true, maxlength: 64 },
   lastLoginIp: { type: String, maxlength: 64 },
   lastLoginAt: { type: Date, default: Date.now },

@@ -22,6 +22,8 @@ import {
   setPasswordWithCode,
   forgotPassword,
   resetPassword,
+  requestDeleteAccountCode,
+  deleteAccount,
   buyCoins
 } from '../controllers/authController';
 import { protect } from '../middlewares/authMiddleware';
@@ -47,6 +49,8 @@ router.post('/profile/update', protect, updateProfile);
 router.post('/profile/change-password', protect, authLimiter, changePassword);
 router.post('/profile/request-password-code', protect, authLimiter, requestSetPasswordCode);
 router.post('/profile/set-password', protect, authLimiter, setPasswordWithCode);
+router.post('/profile/request-delete-code', protect, authLimiter, requestDeleteAccountCode);
+router.post('/profile/delete-account', protect, authLimiter, deleteAccount);
 router.post('/buy-coins', protect, buyCoins);
 
 // Google OAuth login start
