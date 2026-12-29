@@ -12,6 +12,7 @@ import { emitAdminTransaction, emitWalletUpdate } from '../utils/adminEvents';
 import { getSafeErrorMessage } from '../middlewares/errorHandler';
 import { isTokenRevokedByPasswordChange } from '../middlewares/authMiddleware';
 import { censorMessage, validateChatMessage, isChatRateLimited, clearChatRateLimit } from '../utils/chatModeration';
+import { resolveHostingTier } from '../utils/hostingPricing';
 import {
   buildRandomizedQuestions,
   buildTop5Winners,
@@ -460,19 +461,15 @@ export const setupGameSockets = (io: Server) => {
           }
         }
 
-        // Fetch system configurations
+        // Fetch system configurations and authoritatively resolve flat room-size tier pricing
         const config = await getGlobalConfig();
-        const freeTierLimit = config.freeTierLimit || 5;
-        const extraPlayerCoinCost = config.extraPlayerCoinCost || 2;
-
-        let playerLimit = freeTierLimit;
-        let coinCost = 0;
-
-        // Any capacity above the free tier costs coins linearly, not just a fixed set of presets
-        if (playerLimitTier && Number.isFinite(playerLimitTier) && playerLimitTier > freeTierLimit) {
-          playerLimit = Math.min(1000, Math.floor(playerLimitTier));
-          coinCost = (playerLimit - freeTierLimit) * extraPlayerCoinCost;
+        const tierResolution = resolveHostingTier(playerLimitTier, config.hostingTiers);
+        if (!tierResolution.ok) {
+          return socket.emit('error', { message: tierResolution.message });
         }
+
+        const playerLimit = tierResolution.playerLimit;
+        const coinCost = tierResolution.coinCost;
 
         // Find user and check coins
         const userPreview = await User.findById(socket.userId);

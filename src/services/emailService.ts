@@ -1080,7 +1080,7 @@ export const sendWelcomeEmail = async (params: {
     ${bonus > 0 ? renderHeroCallout('Welcome Gift Credited', `+${bonus} Free Coins`, 'emerald', 'Ready to host extra seats, generate AI quizzes & enter Jackpot events') : ''}
     ${renderDetailsTable([
       ...(dailyCoins > 0 ? [{ label: 'Daily Challenge #1 Prize', value: `${dailyCoins} Coins Won Daily`, highlight: 'emerald' as const }] : []),
-      { label: 'Free Lobby Hosting', value: 'Up to 5 players Free per quiz' },
+      { label: 'Free Lobby Hosting', value: 'Up to 10 players Free per room' },
       { label: 'Session Validity', value: 'Verified sign-in stays active for 30 days' }
     ])}
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#eef2ff;border:1px solid #c7d2fe;border-left:4px solid #4f46e5;border-radius:12px;margin:0 0 20px;border-collapse:separate;">

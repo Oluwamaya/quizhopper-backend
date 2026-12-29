@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { GameSession } from '../models/GameSession';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { getGlobalConfig } from '../models/AppConfig';
+import { getMaxHostedPlayers, normalizeHostingTiers } from '../utils/hostingPricing';
 import { sendServerError } from '../middlewares/errorHandler';
 import { getSessionQuestions, rankJackpotPlayers } from '../services/jackpotService';
 
@@ -155,15 +156,17 @@ export const getActiveHostedRooms = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// Retrieve current platform pricing: hosting capacity costs and the coin exchange rate
+// Retrieve current platform pricing: flat room-size hosting tiers and the coin exchange rate
 export const getHostingPricing = async (req: AuthRequest, res: Response) => {
   try {
     const config = await getGlobalConfig();
+    const hostingTiers = normalizeHostingTiers(config.hostingTiers);
     return res.status(200).json({
       success: true,
       pricing: {
+        hostingTiers,
         freeTierLimit: config.freeTierLimit,
-        extraPlayerCoinCost: config.extraPlayerCoinCost,
+        maxHostedPlayers: getMaxHostedPlayers(hostingTiers),
         coinPrice: config.coinPrice,
         aiGenerationCoinCost: config.aiGenerationCoinCost
       }
