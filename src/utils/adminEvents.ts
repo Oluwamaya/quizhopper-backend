@@ -38,3 +38,27 @@ export const emitWalletUpdate = (
   if (!io || !userId) return;
   io.to(`user:${userId}`).emit('wallet_updated', wallet);
 };
+
+// Pushes an immediate logout event to every live socket connection belonging
+// to a user (e.g. session replaced on another device or account suspended)
+// and disconnects those sockets cleanly shortly after delivery.
+export const emitForceLogout = (
+  io: Server | undefined | null,
+  userId: string | undefined | null,
+  payload: { code: string; message: string }
+) => {
+  if (!io || !userId) return;
+  const userRoom = `user:${userId}`;
+  const existingSocketIds = Array.from(io.sockets.adapter.rooms.get(userRoom) || []) as string[];
+  if (existingSocketIds.length === 0) return;
+
+  io.to(userRoom).emit('force_logout', payload);
+  setTimeout(() => {
+    for (const sid of existingSocketIds) {
+      const sock = io.sockets.sockets.get(sid);
+      if (sock && sock.connected) {
+        sock.disconnect(true);
+      }
+    }
+  }, 150);
+};

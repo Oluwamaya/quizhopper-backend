@@ -16,7 +16,7 @@ import {
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { env } from '../config/env';
 import { setCache, getCache, deleteCache } from '../services/redisService';
-import { emitAdminTransaction, emitWalletUpdate } from '../utils/adminEvents';
+import { emitAdminTransaction, emitForceLogout, emitWalletUpdate } from '../utils/adminEvents';
 import { sendServerError } from '../middlewares/errorHandler';
 import {
   isEmailConfigured,
@@ -231,22 +231,10 @@ const sendTokenResponse = async (user: any, _statusCode: number, res: Response, 
   // Immediately kick any active Socket.IO connections belonging to older sessions
   const io = req?.app?.get('socketio');
   if (io && user._id) {
-    const userRoom = `user:${String(user._id)}`;
-    const existingSocketIds = Array.from(io.sockets.adapter.rooms.get(userRoom) || []) as string[];
-    if (existingSocketIds.length > 0) {
-      io.to(userRoom).emit('force_logout', {
-        code: 'SESSION_REPLACED',
-        message: 'You were signed out because your account was logged in on another device.'
-      });
-      setTimeout(() => {
-        for (const sid of existingSocketIds) {
-          const sock = io.sockets.sockets.get(sid);
-          if (sock && sock.connected) {
-            sock.disconnect(true);
-          }
-        }
-      }, 150);
-    }
+    emitForceLogout(io, String(user._id), {
+      code: 'SESSION_REPLACED',
+      message: 'You were signed out because your account was logged in on another device.'
+    });
   }
 
   const token = jwt.sign({ id: user._id, email: user.email, sid: sessionId }, JWT_SECRET, {
@@ -632,6 +620,14 @@ export const adminLogin = async (req: Request, res: Response) => {
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
       return res.status(401).json({ success: false, message: 'Invalid administrator credentials' });
+    }
+
+    if (user.status === 'suspended') {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        message: 'Your account has been suspended. Please contact support for assistance.'
+      });
     }
 
     const token = await sendTokenResponse(user, 200, res, req);
@@ -1024,6 +1020,13 @@ export const devLogin = async (req: Request, res: Response) => {
     }
 
     if (user) {
+      if (user.status === 'suspended') {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_SUSPENDED',
+          message: 'Your account has been suspended. Please contact support for assistance.'
+        });
+      }
       user.lastLoginAt = new Date();
       user.lastActiveAt = new Date();
       await user.save();
