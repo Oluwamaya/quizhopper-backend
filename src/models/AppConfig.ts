@@ -1,9 +1,16 @@
 import { Schema, model, Document } from 'mongoose';
+import {
+  DEFAULT_HOSTING_TIERS,
+  HostingTier,
+  getFreeTierMaxPlayers,
+  normalizeHostingTiers
+} from '../utils/hostingPricing';
 
 export interface IAppConfig extends Document {
   key: string; // e.g. "global"
-  freeTierLimit: number; // e.g. 5 players hosted for free
-  extraPlayerCoinCost: number; // coins charged per player above the free tier (e.g. 2)
+  freeTierLimit: number; // derived from contiguous 0-coin tiers in hostingTiers (default 10)
+  extraPlayerCoinCost: number; // legacy field kept for backward schema compatibility
+  hostingTiers: HostingTier[]; // flat-price tiers by room size (1-10: 0, 11-20: 5, 21-50: 15, 51-100: 25)
   coinPrice: number; // exchange rate of 1 coin in currency (e.g. 200 or 1.00)
   quizPriceCoins: number; // default price of marketplace quizzes in coins (e.g. 5)
   signupCoinGift: number; // coins automatically granted to every new user on signup (e.g. 10)
@@ -25,10 +32,20 @@ export interface IAppConfig extends Document {
   updatedAt: Date;
 }
 
+const HostingTierSchema = new Schema<HostingTier>(
+  {
+    minPlayers: { type: Number, required: true, min: 1 },
+    maxPlayers: { type: Number, required: true, min: 1, max: 1000 },
+    coinCost: { type: Number, required: true, min: 0 }
+  },
+  { _id: false }
+);
+
 const AppConfigSchema = new Schema<IAppConfig>({
   key: { type: String, default: 'global', unique: true },
-  freeTierLimit: { type: Number, default: 5 },
-  extraPlayerCoinCost: { type: Number, default: 2 },
+  freeTierLimit: { type: Number, default: 10 },
+  extraPlayerCoinCost: { type: Number, default: 0 },
+  hostingTiers: { type: [HostingTierSchema], default: () => DEFAULT_HOSTING_TIERS.map((t) => ({ ...t })) },
   coinPrice: { type: Number, default: 200 },
   quizPriceCoins: { type: Number, default: 5 },
   signupCoinGift: { type: Number, default: 10 },
@@ -58,13 +75,20 @@ export const getGlobalConfig = async (): Promise<IAppConfig> => {
   if (!config) {
     config = await AppConfig.create({
       key: 'global',
-      freeTierLimit: 5,
-      extraPlayerCoinCost: 2,
+      freeTierLimit: getFreeTierMaxPlayers(DEFAULT_HOSTING_TIERS),
+      extraPlayerCoinCost: 0,
+      hostingTiers: DEFAULT_HOSTING_TIERS.map((t) => ({ ...t })),
       coinPrice: 200,
       quizPriceCoins: 5,
       signupCoinGift: 10,
       aiGenerationCoinCost: 5
     });
+  } else if (!Array.isArray(config.hostingTiers) || config.hostingTiers.length === 0) {
+    // One-time seamless upgrade for existing DB configs without touching any user wallets/history
+    config.hostingTiers = normalizeHostingTiers(undefined);
+    config.freeTierLimit = getFreeTierMaxPlayers(config.hostingTiers);
+    config.extraPlayerCoinCost = 0;
+    await config.save();
   }
   return config;
 };

@@ -6,6 +6,11 @@ import { JackpotEntry } from '../models/JackpotEntry';
 import { WalletTransaction } from '../models/WalletTransaction';
 import { Withdrawal } from '../models/Withdrawal';
 import { getGlobalConfig, IAppConfig } from '../models/AppConfig';
+import {
+  getFreeTierMaxPlayers,
+  normalizeHostingTiers,
+  validateHostingTiers
+} from '../utils/hostingPricing';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { sendServerError } from '../middlewares/errorHandler';
 import { emitWalletUpdate } from '../utils/adminEvents';
@@ -27,23 +32,27 @@ const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]
 
 // Public-safe subset of platform rules shared across signup pages, creator desk,
 // host dashboard, and withdrawal modals so displayed rates always match live DB rules.
-export const serializePublicConfig = (config: IAppConfig) => ({
-  freeTierLimit: config.freeTierLimit,
-  extraPlayerCoinCost: config.extraPlayerCoinCost,
-  coinPrice: config.coinPrice,
-  signupCoinGift: config.signupCoinGift,
-  aiGenerationCoinCost: config.aiGenerationCoinCost,
-  withdrawalFeePercent: config.withdrawalFeePercent ?? 15,
-  minWithdrawalNaira: config.minWithdrawalNaira ?? 1000,
-  maxWithdrawalNaira: config.maxWithdrawalNaira ?? 100000,
-  dailyWithdrawalLimitNaira: config.dailyWithdrawalLimitNaira ?? 250000,
-  withdrawalMode: config.withdrawalMode || 'auto_paystack',
-  creatorRevenueSharePercent: config.creatorRevenueSharePercent ?? 70,
-  creatorFreeGiveawayFeePercent: config.creatorFreeGiveawayFeePercent ?? 5,
-  soloDailyCustomAiLimit: config.soloDailyCustomAiLimit ?? 5,
-  dailyChallengeWinnerCoins: config.dailyChallengeWinnerCoins ?? 2,
-  updatedAt: config.updatedAt
-});
+export const serializePublicConfig = (config: IAppConfig) => {
+  const hostingTiers = normalizeHostingTiers(config.hostingTiers);
+  return {
+    freeTierLimit: getFreeTierMaxPlayers(hostingTiers),
+    extraPlayerCoinCost: config.extraPlayerCoinCost ?? 0,
+    hostingTiers,
+    coinPrice: config.coinPrice,
+    signupCoinGift: config.signupCoinGift,
+    aiGenerationCoinCost: config.aiGenerationCoinCost,
+    withdrawalFeePercent: config.withdrawalFeePercent ?? 15,
+    minWithdrawalNaira: config.minWithdrawalNaira ?? 1000,
+    maxWithdrawalNaira: config.maxWithdrawalNaira ?? 100000,
+    dailyWithdrawalLimitNaira: config.dailyWithdrawalLimitNaira ?? 250000,
+    withdrawalMode: config.withdrawalMode || 'auto_paystack',
+    creatorRevenueSharePercent: config.creatorRevenueSharePercent ?? 70,
+    creatorFreeGiveawayFeePercent: config.creatorFreeGiveawayFeePercent ?? 5,
+    soloDailyCustomAiLimit: config.soloDailyCustomAiLimit ?? 5,
+    dailyChallengeWinnerCoins: config.dailyChallengeWinnerCoins ?? 2,
+    updatedAt: config.updatedAt
+  };
+};
 
 // Public unauthenticated endpoint so guests on /register and /register/creator
 // see the exact live fees, revenue share, and limits configured by Super Admin.
@@ -85,6 +94,7 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
     const {
       freeTierLimit,
       extraPlayerCoinCost,
+      hostingTiers,
       coinPrice,
       quizPriceCoins,
       signupCoinGift,
@@ -103,18 +113,28 @@ export const updateAdminConfig = async (req: AuthRequest, res: Response) => {
     } = req.body;
     const config = await getGlobalConfig();
 
-    if (freeTierLimit !== undefined) {
-      if (freeTierLimit < 2 || freeTierLimit > 1000) {
-        return res.status(400).json({ success: false, message: 'Free-tier player limit must be between 2 and 1000' });
+    if (hostingTiers !== undefined) {
+      const checkedTiers = validateHostingTiers(hostingTiers);
+      if (!checkedTiers.ok) {
+        return res.status(400).json({ success: false, message: checkedTiers.message });
       }
-      config.freeTierLimit = freeTierLimit;
-    }
+      config.hostingTiers = checkedTiers.tiers;
+      config.freeTierLimit = getFreeTierMaxPlayers(checkedTiers.tiers);
+      config.extraPlayerCoinCost = 0;
+    } else {
+      if (freeTierLimit !== undefined) {
+        if (freeTierLimit < 1 || freeTierLimit > 1000) {
+          return res.status(400).json({ success: false, message: 'Free-tier player limit must be between 1 and 1000' });
+        }
+        config.freeTierLimit = freeTierLimit;
+      }
 
-    if (extraPlayerCoinCost !== undefined) {
-      if (extraPlayerCoinCost < 0) {
-        return res.status(400).json({ success: false, message: 'Extra player coin cost must be 0 or greater' });
+      if (extraPlayerCoinCost !== undefined) {
+        if (extraPlayerCoinCost < 0) {
+          return res.status(400).json({ success: false, message: 'Extra player coin cost must be 0 or greater' });
+        }
+        config.extraPlayerCoinCost = extraPlayerCoinCost;
       }
-      config.extraPlayerCoinCost = extraPlayerCoinCost;
     }
 
     if (coinPrice !== undefined) {
