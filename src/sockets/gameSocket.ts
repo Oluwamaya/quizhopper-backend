@@ -944,26 +944,33 @@ export const setupGameSockets = (io: Server) => {
             return { status: 'rejoined' as const, session };
           }
 
-          // A matching nickname already in this room means this is the same
-          // player reconnecting (lost wifi, closed the tab, switched device)
-          // rather than a brand-new join — let them back in regardless of
-          // how far the game has progressed, instead of flatly rejecting
-          // once it's moved past the lobby.
-          const existingPlayer = session.players.find((p: any) => p.nickname.toLowerCase() === cleanNickname.toLowerCase());
+          // A matching rejoinToken (even in LOBBY or across a newly opened tab) or matching
+          // nickname in progress means this is the same player reconnecting — let them back
+          // in seamlessly instead of treating them as a duplicate/new guest.
+          const existingByToken = rejoinToken
+            ? session.players.find((p: any) => p.rejoinToken && p.rejoinToken === rejoinToken)
+            : undefined;
+          const existingPlayer =
+            existingByToken ||
+            session.players.find((p: any) => p.nickname.toLowerCase() === cleanNickname.toLowerCase());
           if (existingPlayer) {
-            if (session.state === 'LOBBY') {
+            const hasValidToken = Boolean(
+              rejoinToken && existingPlayer.rejoinToken && existingPlayer.rejoinToken === rejoinToken
+            );
+            if (session.state === 'LOBBY' && !hasValidToken) {
               return { status: 'join_failed' as const, message: 'Nickname is already taken. Try another!' };
             }
 
-            if (existingPlayer.rejoinToken && rejoinToken !== existingPlayer.rejoinToken) {
-              return {
-                status: 'join_failed' as const,
-                message: 'This quiz has already started. Only returning players from their original session can rejoin.'
-              };
+            // Security: Prevent any new player or spoofed browser from hijacking an
+            // existing seat without their session's cryptographic rejoinToken.
+            if (!hasValidToken && existingPlayer.rejoinToken) {
+              return { status: 'join_failed' as const, message: 'This quiz has already started and is locked to new players.' };
+            }
             }
 
-            const currentSocket = io.sockets.sockets.get(existingPlayer.socketId);
-            if (currentSocket && currentSocket.connected) {
+            const prevSocketId = existingPlayer.socketId;
+            const currentSocket = prevSocketId ? io.sockets.sockets.get(prevSocketId) : undefined;
+            if (!hasValidToken && currentSocket && currentSocket.connected) {
               return { status: 'join_failed' as const, message: 'Nickname is already taken by an active player in this game.' };
             }
 
@@ -974,7 +981,11 @@ export const setupGameSockets = (io: Server) => {
             ).catch((err: any) => console.error('DB Rejoin Update error:', err));
             syncSession(gamePin, session);
 
-            return { status: 'rejoined' as const, session };
+            return {
+              status: 'rejoined' as const,
+              session,
+              supersededSocketId: prevSocketId && prevSocketId !== socket.id ? prevSocketId : undefined
+            };
           }
 
           if (session.state !== 'LOBBY') {
@@ -1031,15 +1042,28 @@ export const setupGameSockets = (io: Server) => {
         }
 
         if (result.status === 'rejoined') {
-          const { session } = result;
+          const { session, supersededSocketId } = result;
+          if (supersededSocketId) {
+            const oldSock = io.sockets.sockets.get(supersededSocketId);
+            if (oldSock) {
+              oldSock.leave(`room:${gamePin}`);
+              oldSock.emit('rejoin_superseded', {
+                message: 'You resumed this game session in another tab or window.'
+              });
+            }
+          }
           socket.join(`room:${gamePin}`);
-          console.log(`Player ${nickname} rejoined mid-game room:${gamePin} with socket ${socket.id}`);
+          console.log(`Player ${nickname} rejoined room:${gamePin} with socket ${socket.id}`);
 
           const roomState = await getRoomStateSnapshot(session, gamePin);
           const rejoinedPlayer = session.players.find((p: any) => p.socketId === socket.id);
           socket.emit('rejoin_success', {
             roomState,
-            player: { nickname: rejoinedPlayer.nickname, avatar: rejoinedPlayer.avatar }
+            player: {
+              nickname: rejoinedPlayer.nickname,
+              avatar: rejoinedPlayer.avatar,
+              rejoinToken: rejoinedPlayer.rejoinToken
+            }
           });
 
           scheduleLobbyUpdate(io, gamePin);
@@ -1466,20 +1490,36 @@ export const setupGameSockets = (io: Server) => {
     // join/submit-answer — a burst of reconnects (e.g. flaky venue wifi
     // dropping many phones at once) mutates the same in-memory players
     // array and needs the same serialization guarantee.
-    socket.on('player_rejoin', async ({ gamePin, nickname, rejoinToken }: { gamePin: string; nickname: string; rejoinToken?: string }) => {
+    socket.on('player_rejoin', async ({
+      gamePin,
+      nickname,
+      rejoinToken
+    }: {
+      gamePin: string;
+      nickname?: string;
+      rejoinToken?: string;
+    }) => {
       try {
-        // Same outside-the-lock real-time probe as player_join_lobby, for
-        // the same reason: a 2.5s wait must never happen while holding
-        // withRoomLock.
+        // Same outside-the-lock real-time probe as player_join_lobby, unless the caller
+        // already proves seat ownership via their cryptographic rejoinToken (in which
+        // case they are legitimately resuming their own seat in a new tab/link click).
         const peekSession = activeSessions[gamePin];
         if (peekSession) {
           const trimmedNickname = (nickname || '').toLowerCase().trim();
-          const peekMatch = peekSession.isJackpot && socket.userId
-            ? peekSession.players.find((p: any) => p.userId && String(p.userId) === String(socket.userId))
-            : peekSession.players.find((p: any) => p.nickname.toLowerCase() === trimmedNickname);
-          if (peekMatch && peekMatch.socketId && peekMatch.socketId !== socket.id) {
-            const stillAlive = await confirmSocketAlive(io, peekMatch.socketId);
-            if (stillAlive) return; // same as today: a live nickname collision is treated as "not found"
+          const tokenMatched = Boolean(
+            rejoinToken && peekSession.players.some((p: any) => p.rejoinToken && p.rejoinToken === rejoinToken)
+          );
+          if (!tokenMatched) {
+            const peekMatch = peekSession.isJackpot && socket.userId
+              ? peekSession.players.find((p: any) => p.userId && String(p.userId) === String(socket.userId))
+              : peekSession.players.find((p: any) => trimmedNickname && p.nickname.toLowerCase() === trimmedNickname);
+            if (peekMatch && peekMatch.socketId && peekMatch.socketId !== socket.id) {
+              const stillAlive = await confirmSocketAlive(io, peekMatch.socketId);
+              if (stillAlive) {
+                socket.emit('rejoin_failed', { message: 'This seat is currently active in another window.' });
+                return;
+              }
+            }
           }
         }
 
@@ -1488,6 +1528,7 @@ export const setupGameSockets = (io: Server) => {
           if (!session) return null;
 
           let match: any = null;
+          let hasValidToken = false;
           if (session.isJackpot) {
             // Jackpot seats are strictly bound to authenticated userId — prevents seat hijacking
             if (!socket.userId) return null;
@@ -1495,17 +1536,30 @@ export const setupGameSockets = (io: Server) => {
               (p: any) => p.userId && String(p.userId) === String(socket.userId)
             );
           } else {
-            match = session.players.find((p: any) => p.nickname.toLowerCase() === (nickname || '').toLowerCase().trim());
-            if (match && session.state !== 'LOBBY' && match.rejoinToken && rejoinToken !== match.rejoinToken) {
-              return null;
+            const tokenMatch = rejoinToken
+              ? session.players.find((p: any) => p.rejoinToken && p.rejoinToken === rejoinToken)
+              : undefined;
+            if (tokenMatch) {
+              match = tokenMatch;
+              hasValidToken = true;
+            } else {
+              const trimmed = (nickname || '').toLowerCase().trim();
+              match = trimmed
+                ? session.players.find((p: any) => p.nickname.toLowerCase() === trimmed)
+                : undefined;
+              if (match && session.state !== 'LOBBY' && match.rejoinToken && match.rejoinToken !== rejoinToken) {
+                return null;
+              }
             }
           }
           if (!match) return null;
 
-          // Same hijack guard as player_join_lobby: never let a nickname be
-          // reclaimed while that player's own connection is still live.
-          if (match.socketId && match.socketId !== socket.id) {
-            const currentSocket = io.sockets.sockets.get(match.socketId);
+          // Only reject active-socket collisions when the caller has NOT proved ownership
+          // with their valid rejoinToken. When a player re-clicks a shared invite link in a
+          // new tab with their valid rejoinToken, cleanly transfer their seat to the new tab.
+          const prevSocketId = match.socketId;
+          if (!hasValidToken && prevSocketId && prevSocketId !== socket.id) {
+            const currentSocket = io.sockets.sockets.get(prevSocketId);
             if (currentSocket && currentSocket.connected) return null;
           }
 
@@ -1522,20 +1576,40 @@ export const setupGameSockets = (io: Server) => {
 
           syncSession(gamePin, session);
 
-          return { nickname: match.nickname, avatar: match.avatar, session };
+          return {
+            nickname: match.nickname,
+            avatar: match.avatar,
+            rejoinToken: match.rejoinToken,
+            supersededSocketId: hasValidToken && prevSocketId && prevSocketId !== socket.id ? prevSocketId : undefined,
+            session
+          };
         });
 
-        if (!player) return;
+        if (!player) {
+          socket.emit('rejoin_failed', { message: 'Your saved seat in this room is no longer active.' });
+          return;
+        }
+
+        if (player.supersededSocketId) {
+          const oldSock = io.sockets.sockets.get(player.supersededSocketId);
+          if (oldSock) {
+            oldSock.leave(`room:${gamePin}`);
+            oldSock.emit('rejoin_superseded', {
+              message: 'You resumed this game session in another tab or window.'
+            });
+          }
+        }
 
         socket.join(`room:${gamePin}`);
-        console.log(`Player ${nickname} re-joined room:${gamePin} with socket ${socket.id}`);
+        console.log(`Player ${player.nickname} re-joined room:${gamePin} with socket ${socket.id}`);
 
         const roomState = await getRoomStateSnapshot(player.session, gamePin);
         socket.emit('rejoin_success', {
           roomState,
           player: {
             nickname: player.nickname,
-            avatar: player.avatar
+            avatar: player.avatar,
+            rejoinToken: player.rejoinToken
           }
         });
 
