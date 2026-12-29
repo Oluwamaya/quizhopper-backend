@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Response } from 'express';
 import { User } from '../models/User';
 import { Quiz } from '../models/Quiz';
@@ -13,7 +14,7 @@ import {
 } from '../utils/hostingPricing';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { sendServerError } from '../middlewares/errorHandler';
-import { emitWalletUpdate } from '../utils/adminEvents';
+import { emitForceLogout, emitWalletUpdate } from '../utils/adminEvents';
 import { env } from '../config/env';
 import { sendPlatformAnnouncementEmail } from '../services/emailService';
 import { sendPushToAllSubscribed } from '../services/pushService';
@@ -977,6 +978,9 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
       updateFields.status = status;
       if (status === 'active') {
         updateFields.emailVerified = true;
+      } else if (status === 'suspended') {
+        // Rotate activeSessionId so all existing HTTP/socket JWTs fail immediately
+        updateFields.activeSessionId = crypto.randomBytes(16).toString('hex');
       }
     }
     if (isPremium !== undefined) updateFields.isPremium = !!isPremium;
@@ -1033,6 +1037,13 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
     // wouldn't see it update until their next unrelated refresh.
     if (balance !== undefined || coins !== undefined) {
       emitWalletUpdate(req.app.get('socketio'), String(user._id), { coins: user.coins, balance: user.balance });
+    }
+
+    if (status === 'suspended') {
+      emitForceLogout(req.app.get('socketio'), String(user._id), {
+        code: 'ACCOUNT_SUSPENDED',
+        message: 'Your account has been suspended. Please contact support for assistance.'
+      });
     }
 
     return res.status(200).json({ success: true, message: 'User updated successfully', user });
