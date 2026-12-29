@@ -1,5 +1,7 @@
+import crypto from 'crypto';
 import { Response } from 'express';
 import { Quiz } from '../models/Quiz';
+import { AiDraftSession } from '../models/AiDraftSession';
 import { GameSession } from '../models/GameSession';
 import { User } from '../models/User';
 import { WalletTransaction } from '../models/WalletTransaction';
@@ -46,7 +48,7 @@ const validateQuestions = (questions: any): string | null => {
 // Create a custom quiz
 export const createQuiz = async (req: AuthRequest, res: Response) => {
   try {
-    const { title, description, questions } = req.body;
+    const { title, description, questions, aiDraftToken } = req.body;
 
     if (!title || typeof title !== 'string' || !title.trim() || title.length > MAX_TITLE_LENGTH) {
       return res.status(400).json({ success: false, message: `Title is required and must be under ${MAX_TITLE_LENGTH} characters` });
@@ -68,6 +70,13 @@ export const createQuiz = async (req: AuthRequest, res: Response) => {
       questions,
       isDefault: false
     });
+
+    if (typeof aiDraftToken === 'string' && aiDraftToken.trim()) {
+      AiDraftSession.deleteOne({
+        draftToken: aiDraftToken.trim().slice(0, 80),
+        user: req.userId
+      }).catch(() => {});
+    }
 
     return res.status(201).json({ success: true, quiz });
   } catch (error: any) {
@@ -263,14 +272,14 @@ const MAX_AI_TOPIC_LENGTH = 200;
 const MAX_AI_DESCRIPTION_LENGTH = 1000;
 const MAX_AI_QUESTIONS = 25;
 const AI_DIFFICULTIES: QuizDifficulty[] = ['easy', 'medium', 'hard'];
+const FREE_AI_REGENERATIONS_PER_PAID = 2;
+const AI_DRAFT_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 
-// Generate a set of quiz questions with AI, charging coins for the
-// generation. Returns the questions to the client to pre-fill the quiz
-// editor — nothing is saved to the DB here, so the user always reviews
-// before publishing.
+// Generate a set of quiz questions with AI, charging coins on initial generation
+// and granting 2 free regenerations (via AiDraftSession) while refining before save.
 export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
   try {
-    const { topic, description, numQuestions, difficulty } = req.body;
+    const { topic, description, numQuestions, difficulty, draftToken } = req.body;
     const userId = req.userId;
 
     if (!topic || typeof topic !== 'string' || !topic.trim() || topic.length > MAX_AI_TOPIC_LENGTH) {
@@ -288,6 +297,91 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
 
     if (!isAiGenerationConfigured()) {
       return res.status(503).json({ success: false, message: 'AI quiz generation is not configured. Please contact support.' });
+    }
+
+    const trimmedTopic = topic.trim();
+    const trimmedDescription = typeof description === 'string' ? description.trim() : '';
+    const cleanDraftToken = typeof draftToken === 'string' ? draftToken.trim().slice(0, 80) : '';
+
+    // Check if an unsaved draft token has a free regeneration available (atomic claim)
+    let claimedDraft: any = null;
+    if (cleanDraftToken) {
+      const now = new Date();
+      claimedDraft = await AiDraftSession.findOneAndUpdate(
+        {
+          draftToken: cleanDraftToken,
+          user: userId,
+          freeRetriesRemaining: { $gt: 0 },
+          inFlight: { $ne: true },
+          expiresAt: { $gt: now }
+        },
+        {
+          $inc: { freeRetriesRemaining: -1 },
+          $set: { inFlight: true }
+        },
+        { new: true }
+      );
+
+      if (!claimedDraft) {
+        const concurrent = await AiDraftSession.findOne({
+          draftToken: cleanDraftToken,
+          user: userId,
+          inFlight: true,
+          expiresAt: { $gt: now }
+        }).lean();
+        if (concurrent) {
+          return res.status(409).json({
+            success: false,
+            message: 'A quiz regeneration is already in progress. Please wait a moment.'
+          });
+        }
+      }
+    }
+
+    // Free retry path (0 coins charged)
+    if (claimedDraft) {
+      let questions;
+      try {
+        questions = await generateQuizQuestions({
+          topic: trimmedTopic,
+          description: trimmedDescription,
+          numQuestions,
+          difficulty: difficulty as QuizDifficulty,
+          usageFeature: 'host_quiz',
+          userId
+        });
+      } catch (genError: any) {
+        // Restore the free retry so a failed AI call never consumes a free spin
+        await AiDraftSession.updateOne(
+          { _id: claimedDraft._id },
+          { $inc: { freeRetriesRemaining: 1 }, $set: { inFlight: false } }
+        ).catch(() => {});
+        console.error('AI quiz free regeneration failed:', genError);
+        return res.status(502).json({
+          success: false,
+          message: 'AI quiz generation failed. Your free regeneration was preserved — please try again.'
+        });
+      }
+
+      await AiDraftSession.updateOne(
+        { _id: claimedDraft._id },
+        { $set: { inFlight: false, expiresAt: new Date(Date.now() + AI_DRAFT_TTL_MS) } }
+      ).catch(() => {});
+
+      const existingUser = await User.findById(userId).select('coins').lean();
+      return res.status(200).json({
+        success: true,
+        message: 'Quiz regenerated for free!',
+        topic: trimmedTopic,
+        description: trimmedDescription,
+        difficulty,
+        numQuestions,
+        questions,
+        coinsCharged: 0,
+        remainingCoins: existingUser?.coins ?? 0,
+        draftToken: claimedDraft.draftToken,
+        freeRetriesRemaining: claimedDraft.freeRetriesRemaining
+      });
     }
 
     const config = await getGlobalConfig();
@@ -314,9 +408,6 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const trimmedTopic = topic.trim();
-    const trimmedDescription = typeof description === 'string' ? description.trim() : '';
-
     let questions;
     try {
       questions = await generateQuizQuestions({
@@ -338,6 +429,15 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
       });
     }
 
+    const newDraftToken = crypto.randomBytes(16).toString('hex');
+    await AiDraftSession.create({
+      draftToken: newDraftToken,
+      user: userId,
+      freeRetriesRemaining: FREE_AI_REGENERATIONS_PER_PAID,
+      inFlight: false,
+      expiresAt: new Date(Date.now() + AI_DRAFT_TTL_MS)
+    });
+
     await WalletTransaction.create({
       user: userId,
       type: 'ai_quiz_generation',
@@ -353,8 +453,13 @@ export const generateQuizWithAI = async (req: AuthRequest, res: Response) => {
       message: 'Quiz generated successfully!',
       topic: trimmedTopic,
       description: trimmedDescription,
+      difficulty,
+      numQuestions,
       questions,
-      remainingCoins: user.coins
+      coinsCharged: cost,
+      remainingCoins: user.coins,
+      draftToken: newDraftToken,
+      freeRetriesRemaining: FREE_AI_REGENERATIONS_PER_PAID
     });
   } catch (error: any) {
     return sendServerError(res, error, 'generateQuizWithAI');
