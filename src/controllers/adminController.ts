@@ -15,9 +15,14 @@ import {
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { sendServerError } from '../middlewares/errorHandler';
 import { emitForceLogout, emitWalletUpdate } from '../utils/adminEvents';
+import { formatSuspendedNotice, SUPPORT_CONTACT_EMAIL } from '../utils/authHelpers';
 import { env } from '../config/env';
-import { sendPlatformAnnouncementEmail } from '../services/emailService';
-import { sendPushToAllSubscribed } from '../services/pushService';
+import {
+  sendAccountReactivatedEmail,
+  sendAccountSuspendedEmail,
+  sendPlatformAnnouncementEmail
+} from '../services/emailService';
+import { sendPushNotification, sendPushToAllSubscribed } from '../services/pushService';
 import {
   finalizeWithdrawalSuccess,
   getPaystackMerchantBalance,
@@ -935,6 +940,8 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
         phone: user.phone || '',
         status: user.status || 'active',
         emailVerified: user.emailVerified !== false,
+        suspensionReason: user.suspensionReason || '',
+        suspendedAt: user.suspendedAt || null,
         signupIp: user.signupIp || '',
         lastLoginIp: user.lastLoginIp || '',
         lastLoginAt: user.lastLoginAt || user.lastActiveAt || user.createdAt,
@@ -963,7 +970,18 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
 // Modify user flags (grant Premium, Toggle Admin / Super Admin / Creator, adjust balance/coins)
 export const updateUserStatus = async (req: AuthRequest, res: Response) => {
   try {
-    const { targetUserId, isPremium, isAdmin, isSuperAdmin, isCreator, status, balance, coins } = req.body;
+    const {
+      targetUserId,
+      isPremium,
+      isAdmin,
+      isSuperAdmin,
+      isCreator,
+      status,
+      suspensionReason,
+      reactivationNote,
+      balance,
+      coins
+    } = req.body;
 
     if (!targetUserId) {
       return res.status(400).json({ success: false, message: 'Target User ID is required' });
@@ -973,12 +991,36 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ success: false, message: 'You cannot revoke or suspend your own Super Admin account' });
     }
 
+    const existingTarget = await User.findById(targetUserId).select('balance status email displayName suspensionReason');
+    if (!existingTarget) {
+      return res.status(404).json({ success: false, message: 'Target user not found' });
+    }
+
+    const cleanReason = typeof suspensionReason === 'string' ? suspensionReason.trim().slice(0, 400) : '';
+    const cleanReactivationNote = typeof reactivationNote === 'string' ? reactivationNote.trim().slice(0, 400) : '';
+    const wasSuspended = existingTarget.status === 'suspended';
+
     const updateFields: any = {};
     if (status !== undefined && ['pending', 'active', 'suspended'].includes(status)) {
       updateFields.status = status;
       if (status === 'active') {
         updateFields.emailVerified = true;
+        updateFields.suspensionReason = '';
+        updateFields.suspendedAt = null;
+        if (wasSuspended) {
+          updateFields.reactivatedAt = new Date();
+        }
       } else if (status === 'suspended') {
+        if (!wasSuspended && cleanReason.length < 3) {
+          return res.status(400).json({
+            success: false,
+            message: 'Please provide a brief reason for suspending this account (minimum 3 characters).'
+          });
+        }
+        if (cleanReason) {
+          updateFields.suspensionReason = cleanReason;
+        }
+        updateFields.suspendedAt = new Date();
         // Rotate activeSessionId so all existing HTTP/socket JWTs fail immediately
         updateFields.activeSessionId = crypto.randomBytes(16).toString('hex');
       }
@@ -996,10 +1038,6 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
     }
     if (isCreator !== undefined) {
       updateFields.isCreator = !!isCreator;
-    }
-    const existingTarget = await User.findById(targetUserId).select('balance');
-    if (!existingTarget) {
-      return res.status(404).json({ success: false, message: 'Target user not found' });
     }
 
     if (balance !== undefined) {
@@ -1040,10 +1078,53 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
     }
 
     if (status === 'suspended') {
+      const effectiveReason = user.suspensionReason || cleanReason || 'Account review by administrator';
       emitForceLogout(req.app.get('socketio'), String(user._id), {
         code: 'ACCOUNT_SUSPENDED',
-        message: 'Your account has been suspended. Please contact support for assistance.'
+        message: formatSuspendedNotice(effectiveReason)
       });
+
+      if (user.email) {
+        sendAccountSuspendedEmail({
+          to: user.email,
+          name: user.displayName || 'User',
+          reason: effectiveReason
+        }).catch(() => {});
+      }
+
+      sendPushNotification(
+        String(user._id),
+        {
+          title: 'Quiz Hopper Account Suspended',
+          body: `Reason: ${effectiveReason}. Need help? Email ${SUPPORT_CONTACT_EMAIL}.`,
+          tag: 'qh-account-status',
+          renotify: true,
+          requireInteraction: true,
+          url: '/login?error=account_suspended'
+        },
+        undefined,
+        { allowSuspended: true }
+      ).catch(() => {});
+    } else if (status === 'active' && wasSuspended) {
+      if (user.email) {
+        sendAccountReactivatedEmail({
+          to: user.email,
+          name: user.displayName || 'User',
+          note: cleanReactivationNote
+        }).catch(() => {});
+      }
+
+      const pushBody = cleanReactivationNote
+        ? `Your account is active again (${cleanReactivationNote}). Sign in to continue playing, or reach ${SUPPORT_CONTACT_EMAIL}.`
+        : `Your Quiz Hopper account has been reactivated! Sign in to continue playing, or reach ${SUPPORT_CONTACT_EMAIL}.`;
+
+      sendPushNotification(String(user._id), {
+        title: 'Account Reactivated ✅',
+        body: pushBody,
+        tag: 'qh-account-status',
+        renotify: true,
+        url: '/login'
+      }).catch(() => {});
     }
 
     return res.status(200).json({ success: true, message: 'User updated successfully', user });

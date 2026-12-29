@@ -38,6 +38,9 @@ export interface IUser extends Document {
   activeSessionId?: string; // Single active session ID — new login invalidates all other devices
   status: UserStatus;
   emailVerified: boolean;
+  suspensionReason?: string;
+  suspendedAt?: Date;
+  reactivatedAt?: Date;
   signupIp?: string;
   lastLoginIp?: string;
   lastLoginAt?: Date;
@@ -100,6 +103,9 @@ const UserSchema = new Schema<IUser>({
   // new email/password signups explicitly set status='pending', emailVerified=false.
   status: { type: String, enum: ['pending', 'active', 'suspended'], default: 'active', index: true },
   emailVerified: { type: Boolean, default: true },
+  suspensionReason: { type: String, trim: true, maxlength: 400 },
+  suspendedAt: { type: Date },
+  reactivatedAt: { type: Date },
   signupIp: { type: String, index: true, maxlength: 64 },
   lastLoginIp: { type: String, maxlength: 64 },
   lastLoginAt: { type: Date, default: Date.now },

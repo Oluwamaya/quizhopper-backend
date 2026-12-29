@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
 import { User } from '../models/User';
+import { formatSuspendedNotice } from '../utils/authHelpers';
 
 const JWT_SECRET = env.JWT_SECRET;
 
@@ -105,12 +106,12 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
     // Verify token
     const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
 
-    const user = await User.findById(decoded.id).select('passwordChangedAt activeSessionId status emailVerified lastLoginAt');
+    const user = await User.findById(decoded.id).select('passwordChangedAt activeSessionId status suspensionReason emailVerified lastLoginAt');
     if (!user) {
       return res.status(401).json({ success: false, message: 'Account not found. Please log in again.' });
     }
     if (user.status === 'suspended') {
-      return res.status(403).json({ success: false, code: 'ACCOUNT_SUSPENDED', message: 'Your account has been suspended. Contact support for assistance.' });
+      return res.status(403).json({ success: false, code: 'ACCOUNT_SUSPENDED', message: formatSuspendedNotice(user.suspensionReason) });
     }
     if (user.status === 'pending' || user.emailVerified === false) {
       return res.status(403).json({ success: false, code: 'EMAIL_NOT_VERIFIED', message: 'Please verify your email address before accessing your account.' });

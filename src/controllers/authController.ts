@@ -28,6 +28,7 @@ import {
 import {
   canonicalizeEmail,
   checkSignupIpEligibility,
+  formatSuspendedNotice,
   getClientIp
 } from '../utils/authHelpers';
 
@@ -662,7 +663,7 @@ export const login = async (req: Request, res: Response) => {
       return res.status(403).json({
         success: false,
         code: 'ACCOUNT_SUSPENDED',
-        message: 'Your account has been suspended. Please contact support for assistance.'
+        message: formatSuspendedNotice(user.suspensionReason)
       });
     }
 
@@ -767,7 +768,11 @@ export const verifyEmail = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, message: 'Account not found.' });
     }
     if (user.status === 'suspended') {
-      return res.status(403).json({ success: false, message: 'Your account has been suspended.' });
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        message: formatSuspendedNotice(user.suspensionReason)
+      });
     }
 
     const clientIp = getClientIp(req);
@@ -866,7 +871,7 @@ export const adminLogin = async (req: Request, res: Response) => {
       return res.status(403).json({
         success: false,
         code: 'ACCOUNT_SUSPENDED',
-        message: 'Your account has been suspended. Please contact support for assistance.'
+        message: formatSuspendedNotice(user.suspensionReason)
       });
     }
 
@@ -1294,7 +1299,7 @@ export const devLogin = async (req: Request, res: Response) => {
         return res.status(403).json({
           success: false,
           code: 'ACCOUNT_SUSPENDED',
-          message: 'Your account has been suspended. Please contact support for assistance.'
+          message: formatSuspendedNotice(user.suspensionReason)
         });
       }
       user.lastLoginAt = new Date();
