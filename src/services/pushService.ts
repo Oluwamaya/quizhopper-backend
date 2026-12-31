@@ -236,7 +236,10 @@ export const sendPushNotification = async (
               }
             },
             notificationPayload,
-            { TTL: 60 * 60 * 6 } // 6-hour delivery window for offline phones
+            {
+              TTL: 60 * 60 * 6, // 6-hour delivery window for offline phones
+              urgency: 'high' // Wake sleeping Android Doze / iOS APNs immediately
+            }
           );
           sent += 1;
         } catch (err: any) {
@@ -864,30 +867,56 @@ const processDueScheduledBroadcasts = async (io?: Server) => {
   }
 };
 
+let lastTickStartedAt = 0;
+let activeIo: Server | undefined;
+
+const executePushTick = async (io?: Server) => {
+  if (pushTickRunning) return;
+  pushTickRunning = true;
+  lastTickStartedAt = Date.now();
+  try {
+    await processDueScheduledBroadcasts(io ?? activeIo);
+    await runJackpotCountdownPushes();
+    await settleYesterdayDailyChallengeWinner(io ?? activeIo);
+    if (pushConfigured) {
+      await runDailyChallengeReminderPushes();
+    }
+  } catch (err) {
+    console.error('[PushScheduler] Tick error:', err);
+  } finally {
+    pushTickRunning = false;
+  }
+};
+
+/**
+ * Allows external cron/health monitors to nudge the scheduler on cold-sleeping
+ * hosts without starving or overlapping the 30-second background interval.
+ */
+export const runPushSchedulerTickOnce = (io?: Server) => {
+  if (Date.now() - lastTickStartedAt < 20 * 1000) return;
+  void executePushTick(io);
+};
+
 export const startPushNotificationScheduler = (io?: Server) => {
+  if (io) activeIo = io;
   if (pushSchedulerStarted) return;
   pushSchedulerStarted = true;
 
   console.log('[PushScheduler] Initialized (30s scan for Jackpot/Creator alerts, scheduled broadcasts, Daily Challenge #1 settlement & 6 PM WAT reminders).');
 
-  const tick = async () => {
-    if (pushTickRunning) return;
-    pushTickRunning = true;
-    try {
-      await processDueScheduledBroadcasts(io);
-      await runJackpotCountdownPushes();
-      await settleYesterdayDailyChallengeWinner(io);
-      if (pushConfigured) {
-        await runDailyChallengeReminderPushes();
-      }
-    } catch (err) {
-      console.error('[PushScheduler] Tick error:', err);
-    } finally {
-      pushTickRunning = false;
-    }
-  };
-
   // Run first scan 10s after boot, then every 30 seconds
-  setTimeout(() => void tick(), 10000).unref();
-  setInterval(() => void tick(), 30 * 1000).unref();
+  setTimeout(() => void executePushTick(activeIo), 10000).unref();
+  setInterval(() => void executePushTick(activeIo), 30 * 1000).unref();
+
+  // Best-effort public self-keepalive on Render/cloud hosts when an external
+  // URL is configured so background timers survive low-traffic periods.
+  const keepAliveBase = (process.env.RENDER_EXTERNAL_URL || env.BACKEND_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (env.isProduction && /^https:\/\//i.test(keepAliveBase) && !/localhost/i.test(keepAliveBase)) {
+    const keepAliveUrl = `${keepAliveBase}/health`;
+    setInterval(() => {
+      fetch(keepAliveUrl, { method: 'GET' }).catch(() => {});
+    }, 10 * 60 * 1000).unref();
+  }
 };
