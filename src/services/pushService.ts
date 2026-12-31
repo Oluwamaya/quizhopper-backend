@@ -5,9 +5,14 @@ import { User, IPushPreferences } from '../models/User';
 import { GameSession } from '../models/GameSession';
 import { JackpotEntry } from '../models/JackpotEntry';
 import { SoloAttempt } from '../models/SoloModels';
+import { ScheduledBroadcast } from '../models/ScheduledBroadcast';
 import { getGlobalConfig } from '../models/AppConfig';
 import { env } from '../config/env';
-import { sendJackpotReminderEmail, sendJackpotRoomUpdatedEmail } from './emailService';
+import {
+  sendJackpotReminderEmail,
+  sendJackpotRoomUpdatedEmail,
+  sendPlatformAnnouncementEmail
+} from './emailService';
 import { settleYesterdayDailyChallengeWinner } from './dailyChallengeService';
 
 const VAPID_PUBLIC_KEY = env.VAPID_PUBLIC_KEY;
@@ -715,16 +720,151 @@ const runDailyChallengeReminderPushes = async () => {
   }
 };
 
+export interface BroadcastDeliveryResult {
+  emailRecipientCount: number;
+  pushDispatched: boolean;
+}
+
+/**
+ * Dispatches a platform-wide announcement across live sockets, PWA push, and
+ * active verified user emails. Used by both immediate and scheduled broadcasts.
+ */
+export const deliverBroadcastNow = async ({
+  io,
+  message,
+  sendPush = true,
+  sendEmail = true,
+  broadcastTag
+}: {
+  io?: Server;
+  message: string;
+  sendPush?: boolean;
+  sendEmail?: boolean;
+  broadcastTag?: string;
+}): Promise<BroadcastDeliveryResult> => {
+  const trimmedMessage = message.trim();
+
+  if (io) {
+    io.emit('system_announcement', {
+      message: trimmedMessage,
+      date: new Date()
+    });
+  }
+
+  let emailRecipientCount = 0;
+
+  if (sendPush) {
+    void sendPushToAllSubscribed(
+      {
+        title: '📣 Quiz Hopper Announcement',
+        body: trimmedMessage,
+        url: '/host/dashboard',
+        tag: broadcastTag || 'quizhopper-broadcast',
+        renotify: true
+      },
+      'announcements'
+    ).catch((pushErr) => console.error('[BroadcastPush] Background push dispatch failed:', pushErr));
+  }
+
+  if (sendEmail) {
+    const recipients = await User.find({
+      status: 'active',
+      emailVerified: { $ne: false },
+      email: { $exists: true, $ne: '' }
+    }).select('displayName email');
+
+    emailRecipientCount = recipients.length;
+    const appUrl = env.CLIENT_URL.replace(/\/+$/, '');
+
+    void (async () => {
+      try {
+        const BATCH_SIZE = 15;
+        for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+          const batch = recipients.slice(i, i + BATCH_SIZE);
+          await Promise.allSettled(
+            batch.map((u) =>
+              sendPlatformAnnouncementEmail({
+                to: u.email,
+                name: u.displayName || 'Player',
+                message: trimmedMessage,
+                appUrl
+              })
+            )
+          );
+          if (i + BATCH_SIZE < recipients.length) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+        }
+      } catch (emailErr) {
+        console.error('[BroadcastEmail] Background announcement email dispatch failed:', emailErr);
+      }
+    })();
+  }
+
+  return {
+    emailRecipientCount,
+    pushDispatched: sendPush
+  };
+};
+
+/**
+ * Claims and dispatches every due scheduled broadcast in chronological order.
+ * Atomic `findOneAndUpdate` ensures concurrent ticks never double-send, while
+ * the loop handles multiple broadcasts scheduled for the exact same timestamp.
+ */
+const processDueScheduledBroadcasts = async (io?: Server) => {
+  while (true) {
+    const now = new Date();
+    const job = await ScheduledBroadcast.findOneAndUpdate(
+      { status: 'scheduled', scheduledFor: { $lte: now } },
+      { $set: { status: 'processing' } },
+      { sort: { scheduledFor: 1, createdAt: 1 }, new: true }
+    );
+    if (!job) break;
+
+    try {
+      const result = await deliverBroadcastNow({
+        io,
+        message: job.message,
+        sendPush: job.sendPush !== false,
+        sendEmail: job.sendEmail !== false,
+        broadcastTag: `quizhopper-broadcast-${job._id.toString()}`
+      });
+      await ScheduledBroadcast.updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            status: 'sent',
+            sentAt: new Date(),
+            emailRecipientCount: result.emailRecipientCount
+          }
+        }
+      );
+      console.log(
+        `[PushScheduler] Dispatched scheduled broadcast ${job._id.toString()} (emails=${result.emailRecipientCount}, push=${result.pushDispatched}).`
+      );
+    } catch (err: any) {
+      const errMsg = String(err?.message || err || 'Unknown dispatch error').slice(0, 300);
+      await ScheduledBroadcast.updateOne(
+        { _id: job._id },
+        { $set: { status: 'failed', errorMessage: errMsg } }
+      );
+      console.error(`[PushScheduler] Failed scheduled broadcast ${job._id.toString()}:`, err);
+    }
+  }
+};
+
 export const startPushNotificationScheduler = (io?: Server) => {
   if (pushSchedulerStarted) return;
   pushSchedulerStarted = true;
 
-  console.log('[ReminderScheduler] Initialized (30s scan for 30m/10m/Kickoff Push+Email alerts, Daily Challenge #1 settlement & Daily Challenge push).');
+  console.log('[ReminderScheduler] Initialized (30s scan for 30m/10m/Kickoff Push+Email alerts, scheduled broadcasts, Daily Challenge #1 settlement & Daily Challenge push).');
 
   const tick = async () => {
     if (pushTickRunning) return;
     pushTickRunning = true;
     try {
+      await processDueScheduledBroadcasts(io);
       await runJackpotCountdownPushes();
       await settleYesterdayDailyChallengeWinner(io);
       if (pushConfigured) {

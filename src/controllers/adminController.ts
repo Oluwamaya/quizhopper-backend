@@ -1,10 +1,12 @@
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import { Response } from 'express';
 import { User } from '../models/User';
 import { Quiz } from '../models/Quiz';
 import { GameSession } from '../models/GameSession';
 import { JackpotEntry } from '../models/JackpotEntry';
 import { WalletTransaction } from '../models/WalletTransaction';
+import { ScheduledBroadcast } from '../models/ScheduledBroadcast';
 import { getGlobalConfig, IAppConfig } from '../models/AppConfig';
 import {
   getFreeTierMaxPlayers,
@@ -18,11 +20,10 @@ import { formatSuspendedNotice, SUPPORT_CONTACT_EMAIL } from '../utils/authHelpe
 import { env } from '../config/env';
 import {
   sendAccountReactivatedEmail,
-  sendAccountSuspendedEmail,
-  sendPlatformAnnouncementEmail
+  sendAccountSuspendedEmail
 } from '../services/emailService';
 import { clearAnthropicUsageHistory, getAnthropicCreditSummary } from '../services/aiQuizService';
-import { sendPushNotification, sendPushToAllSubscribed } from '../services/pushService';
+import { deliverBroadcastNow, sendPushNotification } from '../services/pushService';
 
 // Escape regex metacharacters so user search input is always treated as a
 // literal substring — an unescaped pattern could both cause a NoSQL/ReDoS
@@ -894,10 +895,11 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// Broadcast an alert popup to all connected sockets AND email active users so offline users are notified too
+// Broadcast an alert popup to all connected sockets AND email active users so offline users are notified too.
+// Supports optional `scheduledFor` ISO datetime so admins can queue one or multiple concurrent/staggered timers.
 export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => {
   try {
-    const { message, sendEmail, sendPush } = req.body;
+    const { message, sendEmail, sendPush, scheduledFor } = req.body;
     if (!message || typeof message !== 'string' || !message.trim()) {
       return res.status(400).json({ success: false, message: 'Announcement message cannot be empty' });
     }
@@ -906,68 +908,53 @@ export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => 
       return res.status(400).json({ success: false, message: 'Announcement message must be under 500 characters' });
     }
 
+    const shouldEmail = sendEmail !== false;
+    const shouldPush = sendPush !== false;
+
+    if (scheduledFor !== undefined && scheduledFor !== null && String(scheduledFor).trim() !== '') {
+      const targetDate = new Date(scheduledFor);
+      if (Number.isNaN(targetDate.getTime())) {
+        return res.status(400).json({ success: false, message: 'Invalid scheduled delivery date/time' });
+      }
+      const nowMs = Date.now();
+      if (targetDate.getTime() < nowMs - 15000) {
+        return res.status(400).json({ success: false, message: 'Scheduled delivery time must be in the future' });
+      }
+      const maxHorizonMs = 90 * 24 * 60 * 60 * 1000;
+      if (targetDate.getTime() > nowMs + maxHorizonMs) {
+        return res.status(400).json({ success: false, message: 'Scheduled delivery must be within 90 days' });
+      }
+
+      const broadcast = await ScheduledBroadcast.create({
+        message: trimmedMessage,
+        sendPush: shouldPush,
+        sendEmail: shouldEmail,
+        scheduledFor: targetDate,
+        status: 'scheduled',
+        createdBy: req.userId && mongoose.isValidObjectId(req.userId)
+          ? new mongoose.Types.ObjectId(req.userId)
+          : undefined
+      });
+
+      return res.status(201).json({
+        success: true,
+        scheduled: true,
+        broadcast,
+        message: 'Announcement scheduled for automated delivery.'
+      });
+    }
+
     const io = req.app.get('socketio');
     if (!io) {
       return res.status(500).json({ success: false, message: 'Socket server instance not active' });
     }
 
-    io.emit('system_announcement', {
+    const { emailRecipientCount } = await deliverBroadcastNow({
+      io,
       message: trimmedMessage,
-      date: new Date()
+      sendPush: shouldPush,
+      sendEmail: shouldEmail
     });
-
-    const shouldEmail = sendEmail !== false;
-    const shouldPush = sendPush !== false;
-    let emailRecipientCount = 0;
-
-    if (shouldPush) {
-      void sendPushToAllSubscribed(
-        {
-          title: '📣 Quiz Hopper Announcement',
-          body: trimmedMessage,
-          url: '/host/dashboard',
-          tag: 'quizhopper-broadcast',
-          renotify: true
-        },
-        'announcements'
-      ).catch((pushErr) => console.error('[BroadcastPush] Background push dispatch failed:', pushErr));
-    }
-
-    if (shouldEmail) {
-      const recipients = await User.find({
-        status: 'active',
-        emailVerified: { $ne: false },
-        email: { $exists: true, $ne: '' }
-      }).select('displayName email');
-
-      emailRecipientCount = recipients.length;
-      const appUrl = env.CLIENT_URL.replace(/\/+$/, '');
-
-      // Dispatch batched emails asynchronously so the admin UI responds immediately
-      void (async () => {
-        try {
-          const BATCH_SIZE = 15;
-          for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
-            const batch = recipients.slice(i, i + BATCH_SIZE);
-            await Promise.allSettled(
-              batch.map((u) =>
-                sendPlatformAnnouncementEmail({
-                  to: u.email,
-                  name: u.displayName || 'Player',
-                  message: trimmedMessage,
-                  appUrl
-                })
-              )
-            );
-            if (i + BATCH_SIZE < recipients.length) {
-              await new Promise((resolve) => setTimeout(resolve, 250));
-            }
-          }
-        } catch (emailErr) {
-          console.error('[BroadcastEmail] Background announcement email dispatch failed:', emailErr);
-        }
-      })();
-    }
 
     const channels: string[] = ['live sockets'];
     if (shouldPush) channels.push('PWA push alerts');
@@ -975,12 +962,72 @@ export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => 
 
     return res.status(200).json({
       success: true,
+      scheduled: false,
       emailRecipientCount,
       pushDispatched: shouldPush,
       message: `Broadcast dispatched via ${channels.join(' + ')}.`
     });
   } catch (error: any) {
     return sendServerError(res, error, 'broadcastAnnouncement');
+  }
+};
+
+// List upcoming scheduled broadcasts (chronological) and recent completed/cancelled broadcasts.
+export const getScheduledBroadcasts = async (_req: AuthRequest, res: Response) => {
+  try {
+    const [upcoming, history] = await Promise.all([
+      ScheduledBroadcast.find({ status: { $in: ['scheduled', 'processing'] } })
+        .sort({ scheduledFor: 1, createdAt: 1 })
+        .limit(100)
+        .lean(),
+      ScheduledBroadcast.find({ status: { $in: ['sent', 'failed', 'cancelled'] } })
+        .sort({ updatedAt: -1 })
+        .limit(25)
+        .lean()
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      upcoming,
+      history
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'getScheduledBroadcasts');
+  }
+};
+
+// Cancel a pending scheduled broadcast before the scheduler dispatches it.
+export const cancelScheduledBroadcast = async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!id || !mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid scheduled broadcast ID' });
+    }
+
+    const updated = await ScheduledBroadcast.findOneAndUpdate(
+      { _id: id, status: 'scheduled' },
+      { $set: { status: 'cancelled', cancelledAt: new Date() } },
+      { new: true }
+    );
+
+    if (!updated) {
+      const existing = await ScheduledBroadcast.findById(id).select('status');
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Scheduled broadcast not found' });
+      }
+      return res.status(400).json({
+        success: false,
+        message: `Cannot cancel broadcast with status "${existing.status}".`
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      broadcast: updated,
+      message: 'Scheduled broadcast cancelled.'
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'cancelScheduledBroadcast');
   }
 };
 

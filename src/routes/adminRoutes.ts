@@ -7,6 +7,8 @@ import {
   getPlatformUserDetail,
   updateUserStatus,
   broadcastAnnouncement,
+  getScheduledBroadcasts,
+  cancelScheduledBroadcast,
   getAllTransactions,
   syncAnthropicCreditBaseline,
   getPartnerAnalytics
@@ -35,6 +37,8 @@ router.get('/users', getPlatformUsers);
 router.get('/user/:id', getPlatformUserDetail);
 router.post('/user/update', updateUserStatus);
 router.post('/broadcast', broadcastAnnouncement);
+router.get('/broadcasts', getScheduledBroadcasts);
+router.delete('/broadcasts/:id', cancelScheduledBroadcast);
 router.post('/anthropic/sync-credit', syncAnthropicCreditBaseline);
 
 export default router;
