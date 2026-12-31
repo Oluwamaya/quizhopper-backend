@@ -966,7 +966,6 @@ export const setupGameSockets = (io: Server) => {
             if (!hasValidToken && existingPlayer.rejoinToken) {
               return { status: 'join_failed' as const, message: 'This quiz has already started and is locked to new players.' };
             }
-            }
 
             const prevSocketId = existingPlayer.socketId;
             const currentSocket = prevSocketId ? io.sockets.sockets.get(prevSocketId) : undefined;
