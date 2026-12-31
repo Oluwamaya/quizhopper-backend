@@ -24,7 +24,7 @@ export interface IScheduledBroadcast extends Document {
 
 const ScheduledBroadcastSchema: Schema = new Schema(
   {
-    message: { type: String, required: true, trim: true, maxlength: 500 },
+    message: { type: String, required: true, trim: true, maxlength: 750 },
     sendPush: { type: Boolean, default: true },
     sendEmail: { type: Boolean, default: true },
     scheduledFor: { type: Date, required: true },

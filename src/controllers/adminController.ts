@@ -1174,8 +1174,8 @@ export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => 
       return res.status(400).json({ success: false, message: 'Announcement message cannot be empty' });
     }
     const trimmedMessage = message.trim();
-    if (trimmedMessage.length > 500) {
-      return res.status(400).json({ success: false, message: 'Announcement message must be under 500 characters' });
+    if (trimmedMessage.length > 750) {
+      return res.status(400).json({ success: false, message: 'Announcement message must be under 750 characters' });
     }
 
     const shouldEmail = sendEmail !== false;

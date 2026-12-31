@@ -738,9 +738,106 @@ export interface BroadcastDeliveryResult {
   pushDispatched: boolean;
 }
 
+const NAME_TOKEN_REGEX = /\{\{\s*(?:name|first[_ ]?name)\s*\}\}|\{\s*(?:name|first[_ ]?name)\s*\}/gi;
+
+const hasNamePlaceholder = (template: string): boolean => {
+  NAME_TOKEN_REGEX.lastIndex = 0;
+  return NAME_TOKEN_REGEX.test(template);
+};
+
+const personalizeBroadcastText = (template: string, recipientName?: string): string => {
+  const cleanName = (recipientName || '').trim() || 'Hopper';
+  return template.replace(NAME_TOKEN_REGEX, cleanName);
+};
+
+const sendPersonalizedAnnouncementPushes = async (
+  templateMessage: string,
+  broadcastTag?: string
+): Promise<{ recipientUsers: number; sent: number }> => {
+  if (!pushConfigured) return { recipientUsers: 0, sent: 0 };
+
+  const subscribers = await User.find({
+    status: 'active',
+    'pushSubscriptions.0': { $exists: true },
+    'pushPreferences.announcements': { $ne: false }
+  })
+    .select('_id displayName pushSubscriptions')
+    .lean();
+
+  if (subscribers.length === 0) return { recipientUsers: 0, sent: 0 };
+
+  const hasToken = hasNamePlaceholder(templateMessage);
+  const tag = broadcastTag || 'quizhopper-broadcast';
+  let totalSent = 0;
+  const BATCH_SIZE = 20;
+
+  for (let i = 0; i < subscribers.length; i += BATCH_SIZE) {
+    const batch = subscribers.slice(i, i + BATCH_SIZE);
+    await Promise.allSettled(
+      batch.map(async (subUser: any) => {
+        const cleanName = (subUser.displayName || '').trim() || 'Player';
+        const personalizedBody = personalizeBroadcastText(templateMessage, cleanName);
+        const title = hasToken
+          ? `📣 Quiz Hopper · For ${cleanName}`
+          : `📣 Hey ${cleanName} — Quiz Hopper`;
+
+        const payloadString = JSON.stringify({
+          notification: {
+            title,
+            body: personalizedBody,
+            icon: '/images/icon-192-any.png',
+            badge: '/images/icon-192-any.png',
+            tag,
+            renotify: true,
+            requireInteraction: false,
+            data: { url: '/host/dashboard' }
+          }
+        });
+
+        const deadEndpoints: string[] = [];
+        for (const sub of subUser.pushSubscriptions || []) {
+          try {
+            await webpush.sendNotification(
+              {
+                endpoint: sub.endpoint,
+                keys: {
+                  auth: sub.keys.auth,
+                  p256dh: sub.keys.p256dh
+                }
+              },
+              payloadString,
+              {
+                TTL: 60 * 60 * 6,
+                urgency: 'high'
+              }
+            );
+            totalSent += 1;
+          } catch (err: any) {
+            if (err?.statusCode === 410 || err?.statusCode === 404) {
+              deadEndpoints.push(sub.endpoint);
+            } else {
+              console.error('[BroadcastPush] Delivery failed:', err?.statusCode || err?.message);
+            }
+          }
+        }
+
+        if (deadEndpoints.length > 0) {
+          await User.updateOne(
+            { _id: subUser._id },
+            { $pull: { pushSubscriptions: { endpoint: { $in: deadEndpoints } } } }
+          ).catch(() => {});
+        }
+      })
+    );
+  }
+
+  return { recipientUsers: subscribers.length, sent: totalSent };
+};
+
 /**
  * Dispatches a platform-wide announcement across live sockets, PWA push, and
- * active verified user emails. Used by both immediate and scheduled broadcasts.
+ * active verified user emails. Replaces `{name}` / `{{name}}` per user so
+ * push notifications and emails address every recipient personally.
  */
 export const deliverBroadcastNow = async ({
   io,
@@ -767,16 +864,9 @@ export const deliverBroadcastNow = async ({
   let emailRecipientCount = 0;
 
   if (sendPush) {
-    void sendPushToAllSubscribed(
-      {
-        title: '📣 Quiz Hopper Announcement',
-        body: trimmedMessage,
-        url: '/host/dashboard',
-        tag: broadcastTag || 'quizhopper-broadcast',
-        renotify: true
-      },
-      'announcements'
-    ).catch((pushErr) => console.error('[BroadcastPush] Background push dispatch failed:', pushErr));
+    void sendPersonalizedAnnouncementPushes(trimmedMessage, broadcastTag).catch((pushErr) =>
+      console.error('[BroadcastPush] Background push dispatch failed:', pushErr)
+    );
   }
 
   if (sendEmail) {
@@ -795,14 +885,15 @@ export const deliverBroadcastNow = async ({
         for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
           const batch = recipients.slice(i, i + BATCH_SIZE);
           await Promise.allSettled(
-            batch.map((u) =>
-              sendPlatformAnnouncementEmail({
+            batch.map((u) => {
+              const personalName = (u.displayName || '').trim() || 'Player';
+              return sendPlatformAnnouncementEmail({
                 to: u.email,
-                name: u.displayName || 'Player',
-                message: trimmedMessage,
+                name: personalName,
+                message: personalizeBroadcastText(trimmedMessage, personalName),
                 appUrl
-              })
-            )
+              });
+            })
           );
           if (i + BATCH_SIZE < recipients.length) {
             await new Promise((resolve) => setTimeout(resolve, 250));
