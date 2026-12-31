@@ -8,6 +8,7 @@ import {
   updateUserStatus,
   broadcastAnnouncement,
   getScheduledBroadcasts,
+  updateScheduledBroadcast,
   cancelScheduledBroadcast,
   getAllTransactions,
   syncAnthropicCreditBaseline,
@@ -38,6 +39,7 @@ router.get('/user/:id', getPlatformUserDetail);
 router.post('/user/update', updateUserStatus);
 router.post('/broadcast', broadcastAnnouncement);
 router.get('/broadcasts', getScheduledBroadcasts);
+router.put('/broadcasts/:id', updateScheduledBroadcast);
 router.delete('/broadcasts/:id', cancelScheduledBroadcast);
 router.post('/anthropic/sync-credit', syncAnthropicCreditBaseline);
 
