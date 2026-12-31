@@ -272,7 +272,7 @@ const serializeAuthUser = (user: any, hasPasswordOverride?: boolean, hasPinOverr
   paidCoins: user.paidCoins ?? 0,
   bonusCoins: user.bonusCoins ?? 0,
   salesCount: user.salesCount,
-  lastLoginAt: user.lastLoginAt || user.lastActiveAt || user.createdAt,
+  lastLoginAt: user.lastLoginAt || null,
   hasGoogle: Boolean(user.googleId),
   hasTransactionPin:
     hasPinOverride !== undefined
