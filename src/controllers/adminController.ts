@@ -1165,41 +1165,60 @@ export const updateUserStatus = async (req: AuthRequest, res: Response) => {
   }
 };
 
+const MAX_BROADCAST_LENGTH = 750;
+const MAX_SCHEDULE_HORIZON_MS = 90 * 24 * 60 * 60 * 1000;
+
+const validateBroadcastMessage = (message: unknown): { ok: true; text: string } | { ok: false; error: string } => {
+  if (!message || typeof message !== 'string' || !message.trim()) {
+    return { ok: false, error: 'Announcement message cannot be empty' };
+  }
+  const text = message.trim();
+  if (text.length > MAX_BROADCAST_LENGTH) {
+    return { ok: false, error: `Announcement message must be under ${MAX_BROADCAST_LENGTH} characters` };
+  }
+  return { ok: true, text };
+};
+
+const validateScheduledDate = (scheduledFor: unknown): { ok: true; date: Date } | { ok: false; error: string } => {
+  const targetDate = new Date(scheduledFor as any);
+  if (Number.isNaN(targetDate.getTime())) {
+    return { ok: false, error: 'Invalid scheduled delivery date/time' };
+  }
+  const nowMs = Date.now();
+  if (targetDate.getTime() < nowMs - 15000) {
+    return { ok: false, error: 'Scheduled delivery time must be in the future' };
+  }
+  if (targetDate.getTime() > nowMs + MAX_SCHEDULE_HORIZON_MS) {
+    return { ok: false, error: 'Scheduled delivery must be within 90 days' };
+  }
+  return { ok: true, date: targetDate };
+};
+
 // Broadcast an alert popup to all connected sockets AND email active users so offline users are notified too.
 // Supports optional `scheduledFor` ISO datetime so admins can queue one or multiple concurrent/staggered timers.
 export const broadcastAnnouncement = async (req: AuthRequest, res: Response) => {
   try {
     const { message, sendEmail, sendPush, scheduledFor } = req.body;
-    if (!message || typeof message !== 'string' || !message.trim()) {
-      return res.status(400).json({ success: false, message: 'Announcement message cannot be empty' });
+    const msgCheck = validateBroadcastMessage(message);
+    if (!msgCheck.ok) {
+      return res.status(400).json({ success: false, message: msgCheck.error });
     }
-    const trimmedMessage = message.trim();
-    if (trimmedMessage.length > 750) {
-      return res.status(400).json({ success: false, message: 'Announcement message must be under 750 characters' });
-    }
+    const trimmedMessage = msgCheck.text;
 
     const shouldEmail = sendEmail !== false;
     const shouldPush = sendPush !== false;
 
     if (scheduledFor !== undefined && scheduledFor !== null && String(scheduledFor).trim() !== '') {
-      const targetDate = new Date(scheduledFor);
-      if (Number.isNaN(targetDate.getTime())) {
-        return res.status(400).json({ success: false, message: 'Invalid scheduled delivery date/time' });
-      }
-      const nowMs = Date.now();
-      if (targetDate.getTime() < nowMs - 15000) {
-        return res.status(400).json({ success: false, message: 'Scheduled delivery time must be in the future' });
-      }
-      const maxHorizonMs = 90 * 24 * 60 * 60 * 1000;
-      if (targetDate.getTime() > nowMs + maxHorizonMs) {
-        return res.status(400).json({ success: false, message: 'Scheduled delivery must be within 90 days' });
+      const dateCheck = validateScheduledDate(scheduledFor);
+      if (!dateCheck.ok) {
+        return res.status(400).json({ success: false, message: dateCheck.error });
       }
 
       const broadcast = await ScheduledBroadcast.create({
         message: trimmedMessage,
         sendPush: shouldPush,
         sendEmail: shouldEmail,
-        scheduledFor: targetDate,
+        scheduledFor: dateCheck.date,
         status: 'scheduled',
         createdBy: req.userId && mongoose.isValidObjectId(req.userId)
           ? new mongoose.Types.ObjectId(req.userId)
@@ -1266,17 +1285,44 @@ export const getScheduledBroadcasts = async (_req: AuthRequest, res: Response) =
   }
 };
 
-// Cancel a pending scheduled broadcast before the scheduler dispatches it.
-export const cancelScheduledBroadcast = async (req: AuthRequest, res: Response) => {
+// Edit and/or re-schedule an unsent broadcast (status: scheduled, cancelled, or failed).
+// Allows fixing typos or time on a queued or cancelled message and putting it back in the queue.
+export const updateScheduledBroadcast = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     if (!id || !mongoose.isValidObjectId(id)) {
       return res.status(400).json({ success: false, message: 'Invalid scheduled broadcast ID' });
     }
 
+    const { message, sendEmail, sendPush, scheduledFor } = req.body;
+    const msgCheck = validateBroadcastMessage(message);
+    if (!msgCheck.ok) {
+      return res.status(400).json({ success: false, message: msgCheck.error });
+    }
+
+    if (scheduledFor === undefined || scheduledFor === null || String(scheduledFor).trim() === '') {
+      return res.status(400).json({ success: false, message: 'Scheduled delivery date/time is required' });
+    }
+    const dateCheck = validateScheduledDate(scheduledFor);
+    if (!dateCheck.ok) {
+      return res.status(400).json({ success: false, message: dateCheck.error });
+    }
+
     const updated = await ScheduledBroadcast.findOneAndUpdate(
-      { _id: id, status: 'scheduled' },
-      { $set: { status: 'cancelled', cancelledAt: new Date() } },
+      { _id: id, status: { $in: ['scheduled', 'cancelled', 'failed'] } },
+      {
+        $set: {
+          message: msgCheck.text,
+          sendPush: sendPush !== false,
+          sendEmail: sendEmail !== false,
+          scheduledFor: dateCheck.date,
+          status: 'scheduled'
+        },
+        $unset: {
+          cancelledAt: '',
+          errorMessage: ''
+        }
+      },
       { new: true }
     );
 
@@ -1287,14 +1333,78 @@ export const cancelScheduledBroadcast = async (req: AuthRequest, res: Response) 
       }
       return res.status(400).json({
         success: false,
-        message: `Cannot cancel broadcast with status "${existing.status}".`
+        message: `Cannot edit broadcast with status "${existing.status}".`
       });
     }
 
     return res.status(200).json({
       success: true,
       broadcast: updated,
-      message: 'Scheduled broadcast cancelled.'
+      message: 'Broadcast updated and scheduled.'
+    });
+  } catch (error: any) {
+    return sendServerError(res, error, 'updateScheduledBroadcast');
+  }
+};
+
+// Cancel a pending scheduled broadcast, or permanently delete any unsent/cancelled/failed broadcast.
+export const cancelScheduledBroadcast = async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!id || !mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid scheduled broadcast ID' });
+    }
+
+    const permanent = String(req.query.permanent || '').toLowerCase() === 'true';
+
+    if (permanent) {
+      const deleted = await ScheduledBroadcast.findOneAndDelete({
+        _id: id,
+        status: { $in: ['scheduled', 'cancelled', 'failed'] }
+      });
+      if (deleted) {
+        return res.status(200).json({
+          success: true,
+          deleted: true,
+          message: 'Scheduled broadcast permanently deleted.'
+        });
+      }
+    } else {
+      const updated = await ScheduledBroadcast.findOneAndUpdate(
+        { _id: id, status: 'scheduled' },
+        { $set: { status: 'cancelled', cancelledAt: new Date() } },
+        { new: true }
+      );
+      if (updated) {
+        return res.status(200).json({
+          success: true,
+          deleted: false,
+          broadcast: updated,
+          message: 'Scheduled broadcast cancelled.'
+        });
+      }
+
+      // Calling DELETE on an already-cancelled or failed unsent entry deletes it cleanly
+      const removedUnsent = await ScheduledBroadcast.findOneAndDelete({
+        _id: id,
+        status: { $in: ['cancelled', 'failed'] }
+      });
+      if (removedUnsent) {
+        return res.status(200).json({
+          success: true,
+          deleted: true,
+          message: 'Cancelled broadcast removed.'
+        });
+      }
+    }
+
+    const existing = await ScheduledBroadcast.findById(id).select('status');
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Scheduled broadcast not found' });
+    }
+    return res.status(400).json({
+      success: false,
+      message: `Cannot modify broadcast with status "${existing.status}".`
     });
   } catch (error: any) {
     return sendServerError(res, error, 'cancelScheduledBroadcast');

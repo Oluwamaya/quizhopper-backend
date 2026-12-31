@@ -8,6 +8,7 @@ import {
   updateUserStatus,
   broadcastAnnouncement,
   getScheduledBroadcasts,
+  updateScheduledBroadcast,
   cancelScheduledBroadcast,
   getAllTransactions,
   getAdminWithdrawals,
@@ -41,6 +42,7 @@ router.get('/user/:id', getPlatformUserDetail);
 router.post('/user/update', updateUserStatus);
 router.post('/broadcast', broadcastAnnouncement);
 router.get('/broadcasts', getScheduledBroadcasts);
+router.put('/broadcasts/:id', updateScheduledBroadcast);
 router.delete('/broadcasts/:id', cancelScheduledBroadcast);
 router.get('/withdrawals', getAdminWithdrawals);
 router.post('/withdrawals/:id/approve', approveAdminWithdrawal);
