@@ -663,7 +663,7 @@ export const getPlatformUsers = async (req: AuthRequest, res: Response) => {
     }
 
     const [users, allCount, activeCount, pendingCount, suspendedCount, deletedCount] = await Promise.all([
-      User.find(listQuery).sort({ createdAt: -1 }),
+      User.find(listQuery).sort({ createdAt: -1 }).lean(),
       User.countDocuments({}),
       User.countDocuments({ $or: [{ status: 'active' }, { status: { $exists: false } }] }),
       User.countDocuments({ status: 'pending' }),
@@ -696,7 +696,7 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
       return res.status(400).json({ success: false, message: 'User ID is required' });
     }
 
-    const user = await User.findById(id);
+    const user = await User.findById(id).lean();
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
@@ -706,7 +706,9 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
       creator: id,
       isDefault: false,
       isJackpot: { $ne: true }
-    }).sort({ createdAt: -1 });
+    })
+      .sort({ createdAt: -1 })
+      .lean();
 
     return res.status(200).json({
       success: true,
@@ -722,8 +724,8 @@ export const getPlatformUserDetail = async (req: AuthRequest, res: Response) => 
         deletedAt: user.deletedAt || null,
         signupIp: user.signupIp || '',
         lastLoginIp: user.lastLoginIp || '',
-        lastLoginAt: user.lastLoginAt || user.lastActiveAt || user.createdAt,
-        lastActiveAt: user.lastActiveAt || user.createdAt,
+        lastLoginAt: user.lastLoginAt || null,
+        lastActiveAt: user.lastActiveAt || null,
         isPremium: user.isPremium,
         isAdmin: Boolean(user.isAdmin || user.isSuperAdmin),
         isSuperAdmin: Boolean(user.isSuperAdmin),

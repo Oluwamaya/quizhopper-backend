@@ -220,7 +220,7 @@ const serializeAuthUser = (user: any, hasPasswordOverride?: boolean) => ({
   balance: user.balance,
   coins: user.coins || 0,
   salesCount: user.salesCount,
-  lastLoginAt: user.lastLoginAt || user.lastActiveAt || user.createdAt,
+  lastLoginAt: user.lastLoginAt || null,
   hasGoogle: Boolean(user.googleId),
   ...(hasPasswordOverride !== undefined
     ? { hasPassword: hasPasswordOverride }

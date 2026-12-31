@@ -45,13 +45,18 @@ export const isTokenRevokedByPasswordChange = async (
   tokenIatSeconds?: number,
   tokenSid?: string
 ): Promise<boolean> => {
-  const user = await User.findById(userId).select('passwordChangedAt activeSessionId status emailVerified lastLoginAt');
+  const user = await User.findById(userId)
+    .select('passwordChangedAt activeSessionId status emailVerified lastLoginAt')
+    .lean();
   if (!user) return true;
   if (user.status === 'deleted' || user.status === 'suspended' || user.status === 'pending' || user.emailVerified === false) return true;
   if (user.activeSessionId && tokenSid !== user.activeSessionId) return true;
-  if (user.lastLoginAt && Date.now() - new Date(user.lastLoginAt).getTime() > THIRTY_DAYS_MS) return true;
+  const effectiveLoginMs = user.lastLoginAt
+    ? new Date(user.lastLoginAt).getTime()
+    : (tokenIatSeconds ? tokenIatSeconds * 1000 : null);
+  if (effectiveLoginMs && Date.now() - effectiveLoginMs > THIRTY_DAYS_MS) return true;
   if (!tokenIatSeconds || !user.passwordChangedAt) return false;
-  return tokenIatSeconds * 1000 < user.passwordChangedAt.getTime() - 1000;
+  return tokenIatSeconds * 1000 < new Date(user.passwordChangedAt).getTime() - 1000;
 };
 
 // Decodes a JWT if one is present, but never rejects the request when it's
@@ -104,7 +109,9 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
     // Verify token
     const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
 
-    const user = await User.findById(decoded.id).select('passwordChangedAt activeSessionId status suspensionReason emailVerified lastLoginAt');
+    const user = await User.findById(decoded.id)
+      .select('passwordChangedAt activeSessionId status suspensionReason emailVerified lastLoginAt')
+      .lean();
     if (!user || user.status === 'deleted') {
       return res.status(401).json({ success: false, code: 'ACCOUNT_DELETED', message: 'This account is no longer active. Please log in or create a new account.' });
     }
@@ -121,14 +128,17 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
         message: 'You were signed out because your account was logged in on another device.'
       });
     }
-    if (user.lastLoginAt && Date.now() - new Date(user.lastLoginAt).getTime() > THIRTY_DAYS_MS) {
+    const effectiveLoginMs = user.lastLoginAt
+      ? new Date(user.lastLoginAt).getTime()
+      : (decoded.iat ? decoded.iat * 1000 : null);
+    if (effectiveLoginMs && Date.now() - effectiveLoginMs > THIRTY_DAYS_MS) {
       return res.status(401).json({
         success: false,
         code: 'LOGIN_WINDOW_EXPIRED',
         message: 'Your 30-day verified login window has expired. Please sign in again.'
       });
     }
-    if (decoded.iat && user.passwordChangedAt && decoded.iat * 1000 < user.passwordChangedAt.getTime() - 1000) {
+    if (decoded.iat && user.passwordChangedAt && decoded.iat * 1000 < new Date(user.passwordChangedAt).getTime() - 1000) {
       return res.status(401).json({ success: false, message: 'Your password was recently changed. Please log in again.' });
     }
 

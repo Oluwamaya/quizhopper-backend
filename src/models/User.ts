@@ -82,8 +82,10 @@ const UserSchema = new Schema<IUser>({
   deletedCanonicalHash: { type: String, index: true, sparse: true, maxlength: 128 },
   signupIp: { type: String, index: true, maxlength: 64 },
   lastLoginIp: { type: String, maxlength: 64 },
-  lastLoginAt: { type: Date, default: Date.now },
-  lastActiveAt: { type: Date, default: Date.now },
+  // Intentionally no default: Date.now here — Mongoose applies schema defaults at read time
+  // when hydrating legacy docs that lack the field, which faked "today" as lastLoginAt.
+  lastLoginAt: { type: Date },
+  lastActiveAt: { type: Date },
   isPremium: { type: Boolean, default: false },
   isAdmin: { type: Boolean, default: false },
   isSuperAdmin: { type: Boolean, default: false },
