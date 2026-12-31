@@ -13,7 +13,7 @@ import mongoose from 'mongoose';
 import { env } from './config/env';
 import { connectDB } from './config/db';
 import { startSessionCleanupCron } from './services/cronService';
-import { startPushNotificationScheduler } from './services/pushService';
+import { runPushSchedulerTickOnce, startPushNotificationScheduler } from './services/pushService';
 import { generalApiLimiter } from './middlewares/rateLimiters';
 import { blockAiScrapersAndCloners, apiHardeningHeaders } from './middlewares/securityMiddleware';
 import { notFoundHandler, errorHandler } from './middlewares/errorHandler';
@@ -174,8 +174,9 @@ app.use('/api/wallet/paystack', paystackRoutes);
 app.use('/api/jackpot', jackpotRoutes);
 app.use('/api/solo', soloRoutes);
 
-// Health check endpoint
+// Health check endpoint (also nudges scheduled push checks when monitored externally)
 app.get('/health', (req, res) => {
+  runPushSchedulerTickOnce(io);
   res.status(200).json({ status: 'ok', time: new Date() });
 });
 
